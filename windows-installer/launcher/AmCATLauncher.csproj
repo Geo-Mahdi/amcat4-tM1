@@ -10,7 +10,7 @@
     <RootNamespace>AmCAT.Launcher</RootNamespace>
     <ApplicationIcon>amcat.ico</ApplicationIcon>
     <ApplicationManifest>app.manifest</ApplicationManifest>
-    <Version>0.2.0</Version>
+    <Version>0.3.0</Version>
     <Product>AmCAT launcher</Product>
     <Company>AmCAT team, Societal Analytics Lab, VU Amsterdam</Company>
     <Copyright>AGPL-3.0</Copyright>

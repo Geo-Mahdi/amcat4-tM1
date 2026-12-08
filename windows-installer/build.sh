@@ -1,10 +1,12 @@
 #!/bin/bash
-# Builds the native AmCAT Windows setup on Linux (no WSL, no Docker needed on the user's PC).
-# Needs: curl, unzip, python3 + pip, uv, node + pnpm (via npx), dotnet 8 SDK, makensis.
+# Builds the AmCAT Windows setup on Linux. The setup holds both routes: the simple route (runs directly
+# on Windows, no WSL) and the Linux engine for WSL (a Debian rootfs with Docker Engine, used only when chosen).
+# Needs: curl, unzip, python3 + pip, uv, node + pnpm (via npx), dotnet 8 SDK, makensis, docker.
+# Behind a TLS-inspecting proxy set BUILD_CA=<ca bundle> and BASE_IMAGE=<debian:bookworm mirror>.
 # Usage: windows-installer/build.sh <path to ccs-amsterdam/amcat4 checkout at the release tag> [version]
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
-SRC="$(cd "$1" && pwd)"; VERSION="${2:-0.2.0}"
+SRC="$(cd "$1" && pwd)"; VERSION="${2:-0.3.0}"
 ES_VERSION=8.18.4; PY_VERSION=3.12.10; CADDY_VERSION=2.10.2
 DOTNET="${DOTNET:-dotnet}"
 W="$HERE/dist/work"; STAGE="$HERE/dist/stage"; rm -rf "$W" "$STAGE"; mkdir -p "$W" "$STAGE/runtime" "$STAGE/app/backend"
@@ -41,6 +43,14 @@ cp "$HERE/native/run_amcat.py" "$HERE/native/Caddyfile" "$STAGE/app/"
 # web app
 cp -r "$SRC/frontend" "$W/fe" && (cd "$W/fe" && npx -y pnpm@9 install --frozen-lockfile && npx -y pnpm@9 build)
 cp -r "$W/fe/dist" "$STAGE/app/ui"
+
+# Linux engine for the WSL route
+echo "$VERSION" > "$HERE/engine/rootfs/etc/amcat-engine-version"
+SECRET=(); [ -n "${BUILD_CA:-}" ] && SECRET=(--secret "id=ca,src=$BUILD_CA")
+docker build --network host "${SECRET[@]}" ${https_proxy:+--build-arg https_proxy=$https_proxy} \
+  --build-arg BASE="${BASE_IMAGE:-debian:bookworm}" -t "amcat-engine:$VERSION" "$HERE/engine"
+mkdir -p "$STAGE/engine"; cid=$(docker create "amcat-engine:$VERSION" /bin/true)
+docker export "$cid" | gzip -6 > "$STAGE/engine/amcat-engine.tar.gz"; docker rm "$cid" >/dev/null
 
 # launcher + setup
 "$DOTNET" build -c Release "$HERE/launcher" -p:Version="$VERSION"

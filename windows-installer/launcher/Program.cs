@@ -1,4 +1,8 @@
-// AmCAT launcher, native route (prototype 0.2)
+// AmCAT launcher (prototype 0.3): one launcher, two routes.
+//  - Simple route (default): AmCAT runs directly on Windows; no WSL, no administrator.
+//  - Linux route (WSL): AmCAT runs in containers inside its own WSL2 Linux ("AmCAT engine");
+//    needs WSL once (administrator + restart). Needed later for the PostgreSQL version of AmCAT.
+// The route is chosen under More... and remembered in %LOCALAPPDATA%\AmCAT\route.txt.
 // Runs AmCAT directly on Windows, without WSL, Docker or administrator rights:
 //   Elasticsearch (bundled Java)  ->  AmCAT server (bundled Python)  ->  web server (Caddy) on http://localhost
 // All three listen on 127.0.0.1 only. The launcher sits in the tray and offers start, stop, open,
@@ -53,6 +57,10 @@ namespace AmCAT.Launcher
         public static string LogDir => Path.Combine(AppData, "logs");
         public static string LogFile => Path.Combine(LogDir, "launcher.log");
         public static string ShowRequestFile => Path.Combine(AppData, "show.request");
+        public static string EngineTar => Path.Combine(InstallDir, "engine", "amcat-engine.tar.gz");
+        public static string WslEngineDir => Path.Combine(AppData, "wsl-engine");
+        public static string RouteFile => Path.Combine(AppData, "route.txt");
+        public const string Distro = "AmCAT";
         public static string BackupRoot => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "AmCAT backups");
     }
 
@@ -89,6 +97,50 @@ namespace AmCAT.Launcher
             return h;
         }
         public static void Add(Process p) { try { AssignProcessToJobObject(handle, p.Handle); } catch { } }
+    }
+
+    /// <summary>Runs wsl.exe hidden, with UTF-8 output.</summary>
+    static class Shell
+    {
+        public static string WslExe
+        {
+            get
+            {
+                var win = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+                var sysnative = Path.Combine(win, "Sysnative", "wsl.exe");
+                return File.Exists(sysnative) ? sysnative : Path.Combine(win, "System32", "wsl.exe");
+            }
+        }
+
+        public static int Run(string exe, string args, Action<string> onLine, int timeoutMs = -1)
+        {
+            var psi = new ProcessStartInfo(exe, args)
+            {
+                UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true,
+                StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8,
+            };
+            psi.EnvironmentVariables["WSL_UTF8"] = "1";
+            using var p = new Process { StartInfo = psi };
+            p.OutputDataReceived += (s, e) => { if (e.Data != null) onLine?.Invoke(e.Data.Replace("\0", "").TrimEnd('\r')); };
+            p.ErrorDataReceived += (s, e) => { if (e.Data != null) onLine?.Invoke(e.Data.Replace("\0", "").TrimEnd('\r')); };
+            try { p.Start(); } catch (Exception ex) { onLine?.Invoke("ERROR cannot run " + exe + ": " + ex.Message); return -1; }
+            p.BeginOutputReadLine(); p.BeginErrorReadLine();
+            var sw = Stopwatch.StartNew();
+            while (!p.WaitForExit(250))
+                if (timeoutMs > 0 && sw.ElapsedMilliseconds > timeoutMs) { try { p.Kill(); } catch { } onLine?.Invoke("(timed out)"); return -2; }
+            p.WaitForExit();
+            return p.ExitCode;
+        }
+
+        public static (int code, string output) Wsl(string args, int timeoutMs = 60000)
+        {
+            var sb = new StringBuilder();
+            int code = Run(WslExe, args, l => sb.AppendLine(l), timeoutMs);
+            return (code, sb.ToString());
+        }
+
+        public static int Ctl(string args, Action<string> onLine, int timeoutMs = -1)
+            => Run(WslExe, $"-d {Paths.Distro} -u root -- /usr/local/bin/amcatctl {args}", onLine, timeoutMs);
     }
 
     /// <summary>One background program (Elasticsearch, AmCAT server or web server) with its own log file.</summary>
@@ -158,7 +210,7 @@ namespace AmCAT.Launcher
         }
     }
 
-    enum State { Checking, Stopped, Starting, Running, Stopping, Error }
+    enum State { Checking, NeedsWsl, NeedsRestart, Installing, Stopped, Starting, Running, Stopping, Error }
 
     class MainForm : Form
     {
@@ -167,7 +219,10 @@ namespace AmCAT.Launcher
         readonly Label title = new Label(), status = new Label(), hint = new Label();
         readonly ProgressBar progress = new ProgressBar();
         readonly Button openBtn = new Button(), startBtn = new Button(), stopBtn = new Button(), backupBtn = new Button(), moreBtn = new Button();
+        readonly Button wslBtn = new Button(), restartBtn = new Button();
         readonly TextBox log = new TextBox();
+        Process keepAlive;
+        ToolStripMenuItem routeItem;
         readonly ContextMenuStrip moreMenu = new ContextMenuStrip();
         readonly System.Windows.Forms.Timer showPoll = new System.Windows.Forms.Timer(), watch = new System.Windows.Forms.Timer();
         readonly Service elastic = new Service("elasticsearch"), api = new Service("amcat-server"), web = new Service("web");
@@ -197,7 +252,7 @@ namespace AmCAT.Launcher
             watch.Interval = 5000;
             watch.Tick += (s, e) =>
             {
-                if (state != State.Running || !busy.IsCompleted) return;
+                if (state != State.Running || !busy.IsCompleted || Route == "wsl") return;
                 var dead = new[] { elastic, api, web }.FirstOrDefault(x => !x.Running);
                 if (dead != null)
                 {
@@ -248,6 +303,9 @@ namespace AmCAT.Launcher
             moreMenu.Items.Add("Open log folder", null, (s, e) => Process.Start("explorer.exe", Q(Paths.LogDir)));
             moreMenu.Items.Add("Open backups folder", null, (s, e) => { Directory.CreateDirectory(Paths.BackupRoot); Process.Start("explorer.exe", Q(Paths.BackupRoot)); });
             moreMenu.Items.Add(new ToolStripSeparator());
+            routeItem = new ToolStripMenuItem("Use the Linux engine (WSL)") { Checked = Route == "wsl", CheckOnClick = false };
+            routeItem.Click += (s, e) => SwitchRoute();
+            moreMenu.Items.Add(routeItem);
             var autostart = new ToolStripMenuItem("Start AmCAT when I log in") { Checked = AutoStart, CheckOnClick = true };
             autostart.CheckedChanged += (s, e) => AutoStart = autostart.Checked;
             moreMenu.Items.Add(autostart);
@@ -256,7 +314,11 @@ namespace AmCAT.Launcher
             log.Font = new Font("Consolas", 9f); log.BackColor = Color.White;
             log.Location = new Point(22, 222); log.Size = new Size(670, 280);
             log.Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
-            Controls.AddRange(new Control[] { title, status, hint, progress, log });
+            wslBtn.Text = "Turn on WSL (asks for an administrator)"; wslBtn.Size = new Size(330, 36); wslBtn.Location = new Point(22, 172);
+            wslBtn.Click += (s, e) => RunBusy(InstallWsl);
+            restartBtn.Text = "Restart the PC now"; restartBtn.Size = new Size(200, 36); restartBtn.Location = new Point(22, 172);
+            restartBtn.Click += (s, e) => RestartPc();
+            Controls.AddRange(new Control[] { title, status, hint, progress, wslBtn, restartBtn, log });
 
             tray.Icon = Icon; tray.Text = "AmCAT"; tray.Visible = true;
             var trayMenu = new ContextMenuStrip();
@@ -294,7 +356,12 @@ namespace AmCAT.Launcher
             if (InvokeRequired) { BeginInvoke(new Action(() => SetState(s, headline, explain))); return; }
             state = s; status.Text = headline; hint.Text = explain;
             status.ForeColor = s == State.Running ? Color.FromArgb(20, 120, 50) : s == State.Error ? Color.FromArgb(180, 30, 30) : Color.FromArgb(30, 30, 30);
-            progress.Visible = s is State.Checking or State.Starting or State.Stopping;
+            progress.Visible = s is State.Checking or State.Starting or State.Stopping or State.Installing;
+            bool setup = s is State.NeedsWsl or State.NeedsRestart;
+            foreach (var b in new[] { openBtn, startBtn, stopBtn, backupBtn }) b.Visible = !setup;
+            wslBtn.Visible = s == State.NeedsWsl; restartBtn.Visible = s == State.NeedsRestart;
+            startBtn.Enabled = s is State.Stopped or State.Error;
+            title.Text = Route == "wsl" ? "AmCAT  (Linux engine)" : "AmCAT";
             openBtn.Enabled = backupBtn.Enabled = s == State.Running;
             startBtn.Enabled = s is State.Stopped or State.Error;
             stopBtn.Enabled = s is State.Running or State.Starting or State.Error;
@@ -381,9 +448,152 @@ namespace AmCAT.Launcher
         };
 
         // ---------- start / stop ----------
+        static string Route
+        {
+            get { try { return File.ReadAllText(Paths.RouteFile).Trim(); } catch { return "simple"; } }
+            set { File.WriteAllText(Paths.RouteFile, value); }
+        }
+
         void StartAmcat()
         {
+            if (Route == "wsl") StartWslRoute(); else StartNative();
+        }
+
+        void SwitchRoute()
+        {
+            string to = Route == "wsl" ? "simple" : "wsl";
+            string msg = to == "wsl"
+                ? "Switch to the Linux engine (WSL)?\n\nAmCAT will then run in containers inside its own Linux. If WSL is not on yet, Windows asks for an administrator once and then for a restart.\n\nProjects are not moved automatically: click Back up now first, then import the backup files in AmCAT after the switch."
+                : "Switch to the simple route (no WSL)?\n\nProjects are not moved automatically: click Back up now first, then import the backup files in AmCAT after the switch. The Linux engine and its data stay on this PC.";
+            if (MessageBox.Show(this, msg, "AmCAT", MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
+            RunBusy(() =>
+            {
+                StopEverything();
+                Route = to;
+                Invoke(new Action(() => routeItem.Checked = to == "wsl"));
+                Log("Route switched to: " + (to == "wsl" ? "Linux engine (WSL)" : "simple (no WSL)"));
+                browserOpenedThisRun = false;
+                StartAmcat();
+            });
+        }
+
+        void StopEverything()
+        {
+            StopAll();
+            if (keepAlive != null || Route == "wsl")
+            {
+                try { if (WslInstalled() && DistroExists()) { Shell.Ctl("stop", Log, 120000); Shell.Run(Shell.WslExe, $"--terminate {Paths.Distro}", Log, 60000); } } catch { }
+                try { if (keepAlive != null && !keepAlive.HasExited) keepAlive.Kill(); } catch { }
+                keepAlive = null;
+            }
+        }
+
+        // ---------- Linux route (WSL) ----------
+        bool WslInstalled() => File.Exists(Shell.WslExe) && Shell.Wsl("--status", 30000).code == 0;
+
+        bool DistroExists()
+        {
+            var (code, output) = Shell.Wsl("--list --quiet", 30000);
+            return code == 0 && output.Split('\n').Any(l => l.Trim().Equals(Paths.Distro, StringComparison.OrdinalIgnoreCase));
+        }
+
+        void StartWslRoute()
+        {
+            SetState(State.Checking, "Checking WSL...", "");
+            Log("Route: Linux engine (WSL)");
+            var (scode, sout) = File.Exists(Shell.WslExe) ? Shell.Wsl("--status", 30000) : (-1, "wsl.exe missing");
+            if (scode != 0)
+            {
+                foreach (var l in sout.Split('\n').Where(l => l.Trim().Length > 0).Take(5)) Log("  " + l.Trim());
+                if (sout.IndexOf("policy", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    SetState(State.Error, "Your organisation has blocked WSL", "Ask your IT department to allow WSL, or switch back to the simple route under More...");
+                    return;
+                }
+                SetState(State.NeedsWsl, "One-time step: turn on WSL", "The Linux engine runs inside the Windows Subsystem for Linux (WSL2). Turning it on needs an administrator once, then a restart. Or switch back to the simple route under More...");
+                ShowWindow();
+                return;
+            }
+            if (!DistroExists())
+            {
+                if (!File.Exists(Paths.EngineTar)) { SetState(State.Error, "The Linux engine file is missing", "Reinstall AmCAT. Missing: " + Paths.EngineTar); return; }
+                SetState(State.Installing, "Setting up the Linux engine (one time)...", "This takes about a minute.");
+                Directory.CreateDirectory(Paths.WslEngineDir);
+                var io = new StringBuilder();
+                int code = Shell.Run(Shell.WslExe, $"--import {Paths.Distro} {Q(Paths.WslEngineDir)} {Q(Paths.EngineTar)} --version 2", l => { Log(l); io.AppendLine(l); }, 15 * 60 * 1000);
+                if (code != 0 || !DistroExists())
+                {
+                    var t = io.ToString();
+                    if (t.Contains("HCS_E_HYPERV_NOT_INSTALLED") || t.Contains("Virtual Machine Platform") || t.IndexOf("restart", StringComparison.OrdinalIgnoreCase) >= 0 || t.IndexOf("reboot", StringComparison.OrdinalIgnoreCase) >= 0)
+                    { SetState(State.NeedsRestart, "Restart the PC to finish turning on WSL", "WSL is installed but Windows needs a restart first."); ShowWindow(); return; }
+                    SetState(State.Error, "Setting up the Linux engine failed", "See the details below, or switch back to the simple route under More...");
+                    return;
+                }
+            }
+
+            SetState(State.Starting, "Starting AmCAT in the Linux engine...", "The first start downloads AmCAT (about 1 GB) and can take several minutes.");
+            if (keepAlive == null || keepAlive.HasExited)
+                keepAlive = Process.Start(new ProcessStartInfo(Shell.WslExe, $"-d {Paths.Distro} -u root -- sleep infinity") { UseShellExecute = false, CreateNoWindow = true });
+            if (keepAlive != null) Job.Add(keepAlive);
+            Thread.Sleep(1500);
+            string already = null;
+            Shell.Ctl("status", l => { if (l.StartsWith("RESULT url=")) already = l.Substring(11); });
+            if (already == null)
+            {
+                int port = FreePort(80, 8080, 8081, 8180);
+                Shell.Ctl($"configure AMCAT_PORT={port} ELASTIC_MEMORY={(RamMb >= 16 * 1024 ? "2g" : "1g")}", Log, 60000);
+            }
+            string newUrl = already, lastError = null;
+            int rc = already != null ? 0 : Shell.Ctl("start", l =>
+            {
+                Log(l);
+                if (l.StartsWith("STATUS pulling")) SetState(State.Starting, "Downloading AmCAT...", "The first start downloads about 1 GB. This can take several minutes.");
+                if (l.StartsWith("STATUS starting")) SetState(State.Starting, "Starting AmCAT...", "Waiting for the search engine and the AmCAT server.");
+                if (l.StartsWith("RESULT url=")) newUrl = l.Substring(11);
+                if (l.StartsWith("ERROR ")) lastError = l.Substring(6);
+            });
+            if (rc == 0 && newUrl != null)
+            {
+                url = newUrl;
+                SetState(State.Running, "AmCAT is running (Linux engine)", $"Open {url} in your browser, or click Open AmCAT. Only this PC can reach it.");
+                if (!browserOpenedThisRun) { browserOpenedThisRun = true; OpenBrowser(); }
+                return;
+            }
+            SetState(State.Error, "AmCAT did not start in the Linux engine",
+                lastError != null && lastError.StartsWith("pull") ? "AmCAT could not be downloaded. Check the internet connection, then click Start." : "Click Start to try again, or switch to the simple route under More...");
+            ShowWindow();
+        }
+
+        void InstallWsl()
+        {
+            SetState(State.Installing, "Turning on WSL...", "Windows asks for an administrator. Click Yes, or ask someone with an administrator account to type their password.");
+            try
+            {
+                using var p = Process.Start(new ProcessStartInfo(Shell.WslExe, "--install --no-distribution") { UseShellExecute = true, Verb = "runas" });
+                p.WaitForExit();
+                Log("wsl --install finished with exit code " + p.ExitCode);
+                if (p.ExitCode != 0) { SetState(State.NeedsWsl, "Turning on WSL did not finish", "WSL reported code " + p.ExitCode + ". Try again, ask IT, or switch back to the simple route under More..."); return; }
+            }
+            catch (System.ComponentModel.Win32Exception)
+            {
+                SetState(State.NeedsWsl, "The administrator step was cancelled", "Click the button again when an administrator is available, or switch back to the simple route under More...");
+                return;
+            }
+            SetState(State.NeedsRestart, "Restart the PC to finish turning on WSL", "Save your work in other programs first. AmCAT opens again by itself after the restart and continues.");
+        }
+
+        void RestartPc()
+        {
+            if (MessageBox.Show(this, "Restart the PC now? Save your work in other programs first.", "AmCAT", MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
+            try { using var k = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\RunOnce"); k.SetValue("AmCAT", Q(Application.ExecutablePath)); } catch { }
+            Process.Start(new ProcessStartInfo("shutdown.exe", "/r /t 5 /c \"Restarting to finish turning on WSL for AmCAT\"") { UseShellExecute = false, CreateNoWindow = true });
+        }
+
+        // ---------- simple route (native) ----------
+        void StartNative()
+        {
             SetState(State.Checking, "Checking this PC...", "");
+            Log("Route: simple (no WSL)");
             Log("AmCAT launcher " + Application.ProductVersion + " | " + Environment.OSVersion.VersionString + " | installed in " + Paths.InstallDir);
             foreach (var f in new[] { Paths.Python, Paths.Caddy, Path.Combine(Paths.ElasticHome, "bin", "elasticsearch.bat") })
                 if (!File.Exists(f)) { SetState(State.Error, "AmCAT is not installed completely", "Reinstall AmCAT. Missing: " + f); return; }
@@ -457,7 +667,7 @@ namespace AmCAT.Launcher
         void StopAmcat()
         {
             SetState(State.Stopping, "Stopping AmCAT...", "");
-            StopAll();
+            StopEverything();
             Log("AmCAT stopped.");
             SetState(State.Stopped, "AmCAT is stopped", "Click Start to start it again. Your projects are kept.");
         }
@@ -492,6 +702,12 @@ namespace AmCAT.Launcher
         {
             if (state != State.Running) { Log("Start AmCAT first."); return; }
             Log("Loading test data (State of the Union speeches)...");
+            if (Route == "wsl")
+            {
+                int c = Shell.Ctl("testdata", Log);
+                Log(c == 0 ? "Test data loaded: open AmCAT and look for 'State of the Union Speeches'." : "Loading test data failed.");
+                return;
+            }
             var psi = new ProcessStartInfo(Paths.Python, "-m amcat4 create-test-index")
             {
                 UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = Paths.DataDir,
@@ -509,7 +725,14 @@ namespace AmCAT.Launcher
         {
             var sb = new StringBuilder();
             sb.AppendLine("AmCAT diagnostic report " + DateTime.Now.ToString("yyyy-MM-dd HH:mm"));
-            sb.AppendLine("Launcher " + Application.ProductVersion + " (native) | " + Environment.OSVersion.VersionString + " | memory MB " + RamMb);
+            sb.AppendLine("Route: " + Route);
+            if (Route == "wsl")
+            {
+                sb.AppendLine("== wsl --version"); sb.AppendLine(Shell.Wsl("--version", 30000).output);
+                sb.AppendLine("== wsl --status"); sb.AppendLine(Shell.Wsl("--status", 30000).output);
+                if (DistroExists()) { sb.AppendLine("== engine"); Shell.Ctl("diag", l => sb.AppendLine(l), 120000); }
+            }
+            sb.AppendLine("Launcher " + Application.ProductVersion + " | " + Environment.OSVersion.VersionString + " | memory MB " + RamMb);
             sb.AppendLine($"State: {state} | {status.Text} | url {url} | ports web {webPort} server {apiPort} search {esPort}");
             sb.AppendLine("Listening ports: " + string.Join(",", IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners().Select(e => e.Port).Distinct().OrderBy(p => p).Take(60)));
             foreach (var s in new[] { elastic, api, web })
@@ -543,7 +766,7 @@ namespace AmCAT.Launcher
         void Quit()
         {
             quitting = true; tray.Visible = false; Hide();
-            Task.Run(() => { try { busy.Wait(3000); } catch { } StopAll(); })
+            Task.Run(() => { try { busy.Wait(3000); } catch { } StopEverything(); })
                 .ContinueWith(_ => BeginInvoke(new Action(Application.Exit)));
         }
 
