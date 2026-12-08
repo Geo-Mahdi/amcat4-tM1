@@ -1,0 +1,4 @@
+dist/
+launcher/bin/
+launcher/obj/
+engine/rootfs/etc/amcat-engine-version

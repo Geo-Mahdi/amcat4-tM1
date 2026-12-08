@@ -1,0 +1,11 @@
+[Unit]
+Description=Kernel settings for Elasticsearch (vm.max_map_count)
+Before=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/sbin/sysctl -w vm.max_map_count=262144
+
+[Install]
+WantedBy=multi-user.target

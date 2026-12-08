@@ -1,0 +1,72 @@
+#!/bin/bash
+# amcatctl: control script inside the AmCAT engine (WSL distro). Called by the Windows launcher:
+#   wsl.exe -d AmCAT -u root -- amcatctl <command> [args]
+# Output is plain text; lines starting with "STATUS " or "RESULT " are read by the launcher.
+set -uo pipefail
+DIR=/opt/amcat
+ENV="$DIR/.env"
+COMPOSE=(docker compose --project-directory "$DIR" -f "$DIR/docker-compose.yml" --env-file "$ENV")
+
+getenv() { grep -E "^$1=" "$ENV" | tail -1 | cut -d= -f2-; }
+setenv() { # setenv KEY VALUE
+  if grep -qE "^$1=" "$ENV"; then sed -i "s|^$1=.*|$1=$2|" "$ENV"; else echo "$1=$2" >> "$ENV"; fi; }
+port() { getenv AMCAT_PORT; }
+
+wait_docker() {
+  for i in $(seq 1 90); do
+    docker info >/dev/null 2>&1 && return 0
+    [ "$i" = 1 ] && echo "Waiting for the container engine to start..."
+    [ "$i" = 20 ] && systemctl restart docker 2>/dev/null
+    sleep 1
+  done
+  echo "ERROR docker: the container engine did not start"; systemctl status docker --no-pager -l | tail -20; return 1
+}
+
+health() { curl -fsS -m 5 "http://127.0.0.1:$(port)/api/config" >/dev/null 2>&1; }
+
+case "${1:-help}" in
+  version) echo "RESULT amcat=$(getenv AMCAT4_VERSION) elastic=$(getenv ELASTIC_VERSION) engine=$(cat /etc/amcat-engine-version 2>/dev/null)";;
+  configure) shift # configure KEY=VALUE ...
+    for kv in "$@"; do setenv "${kv%%=*}" "${kv#*=}"; done
+    p=$(port); if [ "$p" = 80 ]; then setenv AMCAT4_URL "http://localhost"; else setenv AMCAT4_URL "http://localhost:$p"; fi
+    echo "RESULT ok";;
+  start)
+    sysctl -w vm.max_map_count=262144 >/dev/null 2>&1 || echo "WARNING could not set vm.max_map_count"
+    wait_docker || exit 2
+    echo "STATUS pulling"
+    "${COMPOSE[@]}" pull --quiet --policy missing 2>&1 || "${COMPOSE[@]}" pull 2>&1 || { echo "ERROR pull: could not download AmCAT (check the internet connection)"; exit 3; }
+    echo "STATUS starting"
+    "${COMPOSE[@]}" up -d --remove-orphans 2>&1 || { echo "ERROR start: containers did not start"; "${COMPOSE[@]}" ps -a; exit 4; }
+    for i in $(seq 1 180); do health && { echo "STATUS running"; echo "RESULT url=$(getenv AMCAT4_URL)"; exit 0; }; sleep 2; done
+    echo "ERROR health: AmCAT did not answer within 6 minutes"; "${COMPOSE[@]}" ps -a; "${COMPOSE[@]}" logs --tail 30; exit 5;;
+  stop) docker info >/dev/null 2>&1 || { echo "RESULT stopped"; exit 0; }
+    "${COMPOSE[@]}" stop 2>&1; echo "RESULT stopped";;
+  status)
+    if ! docker info >/dev/null 2>&1; then echo "STATUS engine-starting"; exit 0; fi
+    if health; then echo "STATUS running"; echo "RESULT url=$(getenv AMCAT4_URL)";
+    elif [ -n "$("${COMPOSE[@]}" ps -q 2>/dev/null)" ]; then echo "STATUS starting"; else echo "STATUS stopped"; fi;;
+  ps) "${COMPOSE[@]}" ps -a;;
+  logs) "${COMPOSE[@]}" logs --no-color --tail "${2:-200}" 2>&1;;
+  testdata) docker exec amcat4 amcat4 create-test-index 2>&1 && echo "RESULT ok";;
+  backup) # backup <linux dir>: export every project as NDJSON via the AmCAT API
+    out="${2:?backup needs a folder}"; mkdir -p "$out" || exit 1
+    base="http://127.0.0.1:$(port)/api"
+    health || { echo "ERROR backup: AmCAT is not running"; exit 1; }
+    ids=$(curl -fsS "$base/index?show_all=true" | jq -r '.[].id') || { echo "ERROR backup: could not list projects"; exit 1; }
+    n=0; for ix in $ids; do
+      echo "Exporting project $ix..."
+      curl -fsS "$base/index/$ix/download" -o "$out/$ix.ndjson" && n=$((n+1)) || echo "WARNING could not export $ix"
+    done
+    echo "RESULT projects=$n folder=$out";;
+  diag)
+    echo "== engine"; cat /etc/amcat-engine-version 2>/dev/null; uname -r; echo "max_map_count=$(cat /proc/sys/vm/max_map_count)"
+    free -m; df -h / | tail -1
+    echo "== settings"; grep -v -i secret "$ENV"
+    echo "== docker"; systemctl is-active docker; docker version --format '{{.Server.Version}}' 2>&1
+    echo "== containers"; "${COMPOSE[@]}" ps -a 2>&1
+    echo "== health"; health && echo ok || echo "not answering"
+    echo "== logs"; "${COMPOSE[@]}" logs --no-color --tail 60 2>&1;;
+  reset-data) # deletes all AmCAT data in the engine (used only on explicit user request)
+    "${COMPOSE[@]}" down -v 2>&1; echo "RESULT reset";;
+  *) echo "usage: amcatctl version|configure K=V..|start|stop|status|ps|logs [n]|testdata|backup DIR|diag|reset-data"; exit 1;;
+esac
