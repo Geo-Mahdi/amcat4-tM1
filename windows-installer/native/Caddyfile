@@ -1,0 +1,28 @@
+# Web server for AmCAT on Windows (native, no containers).
+# Serves the AmCAT web app and passes /api to the AmCAT server. Only this PC can reach it.
+# Values come from environment variables set by the AmCAT launcher.
+{
+	admin off
+	auto_https off
+	persist_config off
+}
+
+:{$AMCAT_PORT} {
+	bind 127.0.0.1
+	handle /api {
+		reverse_proxy 127.0.0.1:{$AMCAT_API_PORT}
+	}
+	handle /api/* {
+		reverse_proxy 127.0.0.1:{$AMCAT_API_PORT}
+	}
+	handle {
+		root * {$AMCAT_UI_DIR}
+		encode zstd gzip
+		try_files {path} /index.html
+		file_server
+	}
+	header {
+		X-Frame-Options "SAMEORIGIN"
+		-Server
+	}
+}

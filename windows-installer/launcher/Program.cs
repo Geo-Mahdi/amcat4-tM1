@@ -1,10 +1,8 @@
-// AmCAT launcher (prototype 0.1)
-// A small tray app that sets up and runs AmCAT on Windows without Docker Desktop:
-//   1. checks the PC and turns on WSL2 if needed (one administrator prompt, then a restart),
-//   2. imports the "AmCAT engine" (a Debian Linux with Docker Engine) as WSL distro "AmCAT",
-//   3. starts AmCAT inside it and opens http://localhost in the browser,
-//   4. offers stop, backup, logs and a diagnostic report, all as buttons.
-// Everything runs as the normal user except the one-time WSL step.
+// AmCAT launcher, native route (prototype 0.2)
+// Runs AmCAT directly on Windows, without WSL, Docker or administrator rights:
+//   Elasticsearch (bundled Java)  ->  AmCAT server (bundled Python)  ->  web server (Caddy) on http://localhost
+// All three listen on 127.0.0.1 only. The launcher sits in the tray and offers start, stop, open,
+// backup (project export), test data, logs and a diagnostic report, all as buttons.
 
 using System;
 using System.Collections.Generic;
@@ -12,8 +10,12 @@ using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Linq;
+using System.Net;
+using System.Net.Http;
 using System.Net.NetworkInformation;
+using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
@@ -26,10 +28,10 @@ namespace AmCAT.Launcher
         [STAThread]
         static void Main(string[] args)
         {
+            Directory.CreateDirectory(Paths.AppData);
             using var mutex = new Mutex(true, "AmCAT.Launcher.SingleInstance", out bool first);
             if (!first)
             {
-                // Another launcher runs already: ask it to show its window and quit.
                 try { File.WriteAllText(Paths.ShowRequestFile, DateTime.Now.ToString("o")); } catch { }
                 return;
             }
@@ -41,114 +43,174 @@ namespace AmCAT.Launcher
 
     static class Paths
     {
-        public static string InstallDir => AppDomain.CurrentDomain.BaseDirectory;
-        public static string EngineTar => Path.Combine(InstallDir, "engine", "amcat-engine.tar.gz");
+        public static string InstallDir => AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\');
+        public static string ElasticHome => Path.Combine(InstallDir, "runtime", "elasticsearch");
+        public static string Python => Path.Combine(InstallDir, "runtime", "python", "python.exe");
+        public static string Caddy => Path.Combine(InstallDir, "runtime", "caddy", "caddy.exe");
+        public static string AppDir => Path.Combine(InstallDir, "app");
         public static string AppData => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AmCAT");
-        public static string EngineDir => Path.Combine(AppData, "engine");
-        public static string LogFile => Path.Combine(AppData, "launcher.log");
+        public static string DataDir => Path.Combine(AppData, "data");
+        public static string LogDir => Path.Combine(AppData, "logs");
+        public static string LogFile => Path.Combine(LogDir, "launcher.log");
         public static string ShowRequestFile => Path.Combine(AppData, "show.request");
         public static string BackupRoot => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "AmCAT backups");
-        public const string Distro = "AmCAT";
     }
 
-    /// <summary>Runs wsl.exe and other commands, hidden, with UTF-8 output.</summary>
-    static class Shell
+    /// <summary>Windows job object: every process in it ends when the launcher ends, even after a crash.</summary>
+    static class Job
     {
-        public static string WslExe
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr CreateJobObject(IntPtr a, string name);
+        [DllImport("kernel32.dll")] static extern bool SetInformationJobObject(IntPtr job, int infoClass, ref JOBOBJECT_EXTENDED_LIMIT_INFORMATION info, uint len);
+        [DllImport("kernel32.dll")] static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct JOBOBJECT_BASIC_LIMIT_INFORMATION
         {
-            get
-            {
-                // A 32-bit process would see SysWOW64; use Sysnative then.
-                var win = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
-                var sysnative = Path.Combine(win, "Sysnative", "wsl.exe");
-                if (File.Exists(sysnative)) return sysnative;
-                return Path.Combine(win, "System32", "wsl.exe");
-            }
+            public long PerProcessUserTimeLimit, PerJobUserTimeLimit; public uint LimitFlags;
+            public UIntPtr MinimumWorkingSetSize, MaximumWorkingSetSize; public uint ActiveProcessLimit;
+            public UIntPtr Affinity; public uint PriorityClass, SchedulingClass;
+        }
+        [StructLayout(LayoutKind.Sequential)]
+        struct IO_COUNTERS { public ulong a, b, c, d, e, f; }
+        [StructLayout(LayoutKind.Sequential)]
+        struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+        {
+            public JOBOBJECT_BASIC_LIMIT_INFORMATION BasicLimitInformation; public IO_COUNTERS IoInfo;
+            public UIntPtr ProcessMemoryLimit, JobMemoryLimit, PeakProcessMemoryUsed, PeakJobMemoryUsed;
         }
 
-        public static int Run(string exe, string args, Action<string> onLine, int timeoutMs = -1, CancellationToken ct = default)
+        static readonly IntPtr handle = Create();
+        static IntPtr Create()
         {
+            var h = CreateJobObject(IntPtr.Zero, null);
+            var info = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
+            info.BasicLimitInformation.LimitFlags = 0x2000; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            SetInformationJobObject(h, 9, ref info, (uint)Marshal.SizeOf(typeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION)));
+            return h;
+        }
+        public static void Add(Process p) { try { AssignProcessToJobObject(handle, p.Handle); } catch { } }
+    }
+
+    /// <summary>One background program (Elasticsearch, AmCAT server or web server) with its own log file.</summary>
+    class Service
+    {
+        public readonly string Name;
+        Process proc;
+        StreamWriter logWriter;
+        readonly Queue<string> tail = new Queue<string>();
+        public Action<string> OnLine;
+
+        public Service(string name) { Name = name; }
+        public bool Running => proc != null && !proc.HasExited;
+        public int? ExitCode => proc != null && proc.HasExited ? proc.ExitCode : (int?)null;
+        public string LogPath => Path.Combine(Paths.LogDir, Name + ".log");
+
+        public void Start(string exe, string args, string workDir, IDictionary<string, string> env)
+        {
+            Stop();
+            Directory.CreateDirectory(Paths.LogDir);
+            logWriter = new StreamWriter(new FileStream(LogPath, FileMode.Create, FileAccess.Write, FileShare.ReadWrite), Encoding.UTF8) { AutoFlush = true };
             var psi = new ProcessStartInfo(exe, args)
             {
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                StandardOutputEncoding = Encoding.UTF8,
-                StandardErrorEncoding = Encoding.UTF8,
+                UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = workDir,
+                RedirectStandardOutput = true, RedirectStandardError = true,
+                StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8,
             };
-            psi.EnvironmentVariables["WSL_UTF8"] = "1"; // wsl.exe prints UTF-16 otherwise
-            using var p = new Process { StartInfo = psi };
-            p.OutputDataReceived += (s, e) => { if (e.Data != null) onLine?.Invoke(Clean(e.Data)); };
-            p.ErrorDataReceived += (s, e) => { if (e.Data != null) onLine?.Invoke(Clean(e.Data)); };
-            try { p.Start(); }
-            catch (Exception ex) { onLine?.Invoke("ERROR cannot run " + exe + ": " + ex.Message); return -1; }
-            p.BeginOutputReadLine();
-            p.BeginErrorReadLine();
-            var sw = Stopwatch.StartNew();
-            while (!p.WaitForExit(250))
+            foreach (var kv in env)
             {
-                if (ct.IsCancellationRequested || (timeoutMs > 0 && sw.ElapsedMilliseconds > timeoutMs))
-                {
-                    try { p.Kill(); } catch { }
-                    onLine?.Invoke(ct.IsCancellationRequested ? "(cancelled)" : "(timed out)");
-                    return -2;
-                }
+                if (string.IsNullOrEmpty(kv.Value)) psi.EnvironmentVariables.Remove(kv.Key); else psi.EnvironmentVariables[kv.Key] = kv.Value;
             }
-            p.WaitForExit();
-            return p.ExitCode;
+            proc = new Process { StartInfo = psi, EnableRaisingEvents = true };
+            proc.OutputDataReceived += (s, e) => Line(e.Data);
+            proc.ErrorDataReceived += (s, e) => Line(e.Data);
+            proc.Start();
+            Job.Add(proc);
+            proc.BeginOutputReadLine();
+            proc.BeginErrorReadLine();
         }
 
-        public static (int code, string output) Capture(string exe, string args, int timeoutMs = 60000)
+        void Line(string l)
         {
-            var sb = new StringBuilder();
-            int code = Run(exe, args, l => sb.AppendLine(l), timeoutMs);
-            return (code, sb.ToString());
+            if (l == null) return;
+            try { logWriter?.WriteLine(l); } catch { }
+            lock (tail) { tail.Enqueue(l); while (tail.Count > 300) tail.Dequeue(); }
+            OnLine?.Invoke(l);
         }
 
-        public static (int code, string output) Wsl(string args, int timeoutMs = 60000) => Capture(WslExe, args, timeoutMs);
+        public string[] Tail(int n) { lock (tail) return tail.Skip(Math.Max(0, tail.Count - n)).ToArray(); }
 
-        public static int Ctl(string args, Action<string> onLine, int timeoutMs = -1, CancellationToken ct = default)
-            => Run(WslExe, $"-d {Paths.Distro} -u root -- /usr/local/bin/amcatctl {args}", onLine, timeoutMs, ct);
-
-        static string Clean(string s) => s.Replace("\0", "").TrimEnd('\r');
+        public void Stop()
+        {
+            if (proc != null && !proc.HasExited)
+            {
+                // Kill the whole process tree (elasticsearch.bat starts java as a child).
+                try
+                {
+                    using var k = Process.Start(new ProcessStartInfo("taskkill.exe", $"/PID {proc.Id} /T /F") { UseShellExecute = false, CreateNoWindow = true });
+                    k.WaitForExit(15000);
+                }
+                catch { }
+                try { if (!proc.HasExited) proc.Kill(); } catch { }
+            }
+            proc = null;
+            try { logWriter?.Dispose(); } catch { }
+            logWriter = null;
+        }
     }
 
-    enum State { Checking, NeedsWsl, NeedsRestart, Installing, Stopped, Starting, Running, Stopping, Error }
+    enum State { Checking, Stopped, Starting, Running, Stopping, Error }
 
     class MainForm : Form
     {
         readonly bool startMinimized;
         readonly NotifyIcon tray = new NotifyIcon();
-        readonly Label title = new Label();
-        readonly Label status = new Label();
-        readonly Label hint = new Label();
+        readonly Label title = new Label(), status = new Label(), hint = new Label();
         readonly ProgressBar progress = new ProgressBar();
         readonly Button openBtn = new Button(), startBtn = new Button(), stopBtn = new Button(), backupBtn = new Button(), moreBtn = new Button();
-        readonly Button wslBtn = new Button(), restartBtn = new Button();
         readonly TextBox log = new TextBox();
         readonly ContextMenuStrip moreMenu = new ContextMenuStrip();
-        readonly System.Windows.Forms.Timer showPoll = new System.Windows.Forms.Timer();
-        Process keepAlive;
+        readonly System.Windows.Forms.Timer showPoll = new System.Windows.Forms.Timer(), watch = new System.Windows.Forms.Timer();
+        readonly Service elastic = new Service("elasticsearch"), api = new Service("amcat-server"), web = new Service("web");
+        static readonly HttpClient http = new HttpClient(new HttpClientHandler { UseProxy = false, AutomaticDecompression = DecompressionMethods.None }) { Timeout = TimeSpan.FromSeconds(5) };
         State state = State.Checking;
+        int webPort, apiPort, esPort;
         string url = "http://localhost";
-        bool browserOpenedThisRun;
-        bool quitting;
+        bool browserOpenedThisRun, quitting;
         Task busy = Task.CompletedTask;
 
         public MainForm(bool minimized)
         {
             startMinimized = minimized;
-            Directory.CreateDirectory(Paths.AppData);
+            Directory.CreateDirectory(Paths.LogDir);
             BuildUi();
-            Load += (s, e) => { if (startMinimized) BeginInvoke(new Action(Hide)); RunBusy(CheckAndStart); };
+            elastic.OnLine = l => { if (l.Contains("ERROR") || l.Contains("WARN") && !l.Contains("deprecation")) Log("[search] " + Short(l)); };
+            api.OnLine = l => { if (!l.Contains("GET /api") && !l.Contains("elastic_transport")) Log("[server] " + Short(l)); };
+            web.OnLine = l => { if (l.Contains("\"error\"")) Log("[web] " + Short(l)); };
+            Load += (s, e) => { if (startMinimized) BeginInvoke(new Action(Hide)); RunBusy(StartAmcat); };
             showPoll.Interval = 700;
             showPoll.Tick += (s, e) =>
             {
                 if (File.Exists(Paths.ShowRequestFile)) { try { File.Delete(Paths.ShowRequestFile); } catch { } ShowWindow(); }
             };
             showPoll.Start();
+            // Notice when a part of AmCAT stops by itself while it should be running.
+            watch.Interval = 5000;
+            watch.Tick += (s, e) =>
+            {
+                if (state != State.Running || !busy.IsCompleted) return;
+                var dead = new[] { elastic, api, web }.FirstOrDefault(x => !x.Running);
+                if (dead != null)
+                {
+                    Log($"{dead.Name} stopped unexpectedly (exit code {dead.ExitCode}). Last lines:");
+                    foreach (var l in dead.Tail(15)) Log("  " + Short(l));
+                    SetState(State.Error, "AmCAT stopped unexpectedly", "Click Start to start it again. If it keeps happening, use More... > Copy diagnostic report.");
+                    tray.ShowBalloonTip(5000, "AmCAT stopped", "A part of AmCAT stopped unexpectedly. Open the AmCAT window for details.", ToolTipIcon.Warning);
+                }
+            };
+            watch.Start();
         }
+
+        static string Short(string l) => l.Length > 400 ? l.Substring(0, 400) + "..." : l;
 
         // ---------- UI ----------
         void BuildUi()
@@ -160,76 +222,47 @@ namespace AmCAT.Launcher
             MinimumSize = new Size(600, 420);
             StartPosition = FormStartPosition.CenterScreen;
 
-            title.Text = "AmCAT";
-            title.Font = new Font("Segoe UI Semibold", 20f);
-            title.AutoSize = true;
-            title.Location = new Point(20, 14);
-
-            status.Font = new Font("Segoe UI Semibold", 12f);
-            status.AutoSize = false;
-            status.Location = new Point(22, 62);
-            status.Size = new Size(670, 26);
+            title.Text = "AmCAT"; title.Font = new Font("Segoe UI Semibold", 20f); title.AutoSize = true; title.Location = new Point(20, 14);
+            status.Font = new Font("Segoe UI Semibold", 12f); status.Location = new Point(22, 62); status.Size = new Size(670, 26);
             status.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
-
-            hint.AutoSize = false;
-            hint.Location = new Point(22, 90);
-            hint.Size = new Size(670, 58);
+            hint.Location = new Point(22, 90); hint.Size = new Size(670, 58); hint.ForeColor = Color.FromArgb(70, 70, 70);
             hint.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
-            hint.ForeColor = Color.FromArgb(70, 70, 70);
-
-            progress.Location = new Point(22, 152);
-            progress.Size = new Size(670, 8);
-            progress.Style = ProgressBarStyle.Marquee;
+            progress.Location = new Point(22, 152); progress.Size = new Size(670, 8); progress.Style = ProgressBarStyle.Marquee;
             progress.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
 
-            int x = 22, y = 172;
+            int x = 22;
             foreach (var (b, t) in new[] { (openBtn, "Open AmCAT"), (startBtn, "Start"), (stopBtn, "Stop"), (backupBtn, "Back up now"), (moreBtn, "More...") })
             {
-                b.Text = t; b.Location = new Point(x, y); b.Size = new Size(t == "Open AmCAT" ? 140 : 120, 36);
-                x += b.Width + 8;
-                Controls.Add(b);
+                b.Text = t; b.Location = new Point(x, 172); b.Size = new Size(t == "Open AmCAT" ? 140 : 120, 36);
+                x += b.Width + 8; Controls.Add(b);
             }
             openBtn.Font = new Font("Segoe UI Semibold", 10f);
             openBtn.Click += (s, e) => OpenBrowser();
-            startBtn.Click += (s, e) => RunBusy(CheckAndStart);
+            startBtn.Click += (s, e) => RunBusy(StartAmcat);
             stopBtn.Click += (s, e) => RunBusy(StopAmcat);
             backupBtn.Click += (s, e) => RunBusy(Backup);
             moreBtn.Click += (s, e) => moreMenu.Show(moreBtn, new Point(0, moreBtn.Height));
 
             moreMenu.Items.Add("Load test data (State of the Union speeches)", null, (s, e) => RunBusy(TestData));
-            moreMenu.Items.Add("Show AmCAT logs", null, (s, e) => RunBusy(ShowLogs));
             moreMenu.Items.Add("Copy diagnostic report", null, (s, e) => RunBusy(CopyDiagnostics));
+            moreMenu.Items.Add("Open log folder", null, (s, e) => Process.Start("explorer.exe", Q(Paths.LogDir)));
             moreMenu.Items.Add("Open backups folder", null, (s, e) => { Directory.CreateDirectory(Paths.BackupRoot); Process.Start("explorer.exe", Q(Paths.BackupRoot)); });
             moreMenu.Items.Add(new ToolStripSeparator());
             var autostart = new ToolStripMenuItem("Start AmCAT when I log in") { Checked = AutoStart, CheckOnClick = true };
             autostart.CheckedChanged += (s, e) => AutoStart = autostart.Checked;
             moreMenu.Items.Add(autostart);
 
-            wslBtn.Text = "Turn on WSL (asks for an administrator)";
-            wslBtn.Size = new Size(330, 36);
-            wslBtn.Location = new Point(22, 172);
-            wslBtn.Click += (s, e) => RunBusy(InstallWsl);
-            restartBtn.Text = "Restart the PC now";
-            restartBtn.Size = new Size(200, 36);
-            restartBtn.Location = new Point(22, 172);
-            restartBtn.Click += (s, e) => RestartPc();
-
-            log.Multiline = true; log.ReadOnly = true; log.ScrollBars = ScrollBars.Vertical;
-            log.Font = new Font("Consolas", 9f);
-            log.BackColor = Color.White;
-            log.Location = new Point(22, 222);
-            log.Size = new Size(670, 280);
+            log.Multiline = true; log.ReadOnly = true; log.ScrollBars = ScrollBars.Vertical; log.WordWrap = false;
+            log.Font = new Font("Consolas", 9f); log.BackColor = Color.White;
+            log.Location = new Point(22, 222); log.Size = new Size(670, 280);
             log.Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
+            Controls.AddRange(new Control[] { title, status, hint, progress, log });
 
-            Controls.AddRange(new Control[] { title, status, hint, progress, wslBtn, restartBtn, log });
-
-            tray.Icon = Icon;
-            tray.Text = "AmCAT";
-            tray.Visible = true;
+            tray.Icon = Icon; tray.Text = "AmCAT"; tray.Visible = true;
             var trayMenu = new ContextMenuStrip();
             trayMenu.Items.Add("Open AmCAT", null, (s, e) => OpenBrowser());
             trayMenu.Items.Add("Show window", null, (s, e) => ShowWindow());
-            trayMenu.Items.Add("Start", null, (s, e) => RunBusy(CheckAndStart));
+            trayMenu.Items.Add("Start", null, (s, e) => RunBusy(StartAmcat));
             trayMenu.Items.Add("Stop", null, (s, e) => RunBusy(StopAmcat));
             trayMenu.Items.Add("Back up now", null, (s, e) => RunBusy(Backup));
             trayMenu.Items.Add(new ToolStripSeparator());
@@ -243,44 +276,26 @@ namespace AmCAT.Launcher
                 {
                     e.Cancel = true; Hide();
                     if (state == State.Running)
-                        tray.ShowBalloonTip(4000, "AmCAT keeps running", "AmCAT is still running. Use the tray icon to open or stop it.", ToolTipIcon.Info);
+                        tray.ShowBalloonTip(4000, "AmCAT keeps running", "AmCAT is still running. Use the tray icon to open it, or Quit to stop it.", ToolTipIcon.Info);
                 }
             };
+            FormClosed += (s, e) => StopAll();
             SetState(State.Checking, "Checking this PC...", "");
         }
 
         static Icon LoadIcon()
         {
-            try
-            {
-                using var s = typeof(MainForm).Assembly.GetManifestResourceStream("amcat.ico");
-                if (s != null) return new Icon(s);
-            }
-            catch { }
+            try { using var s = typeof(MainForm).Assembly.GetManifestResourceStream("amcat.ico"); if (s != null) return new Icon(s); } catch { }
             return SystemIcons.Application;
         }
 
         void SetState(State s, string headline, string explain)
         {
             if (InvokeRequired) { BeginInvoke(new Action(() => SetState(s, headline, explain))); return; }
-            state = s;
-            status.Text = headline;
-            hint.Text = explain;
-            status.ForeColor = s switch
-            {
-                State.Running => Color.FromArgb(20, 120, 50),
-                State.Error => Color.FromArgb(180, 30, 30),
-                State.NeedsWsl or State.NeedsRestart => Color.FromArgb(170, 100, 0),
-                _ => Color.FromArgb(30, 30, 30),
-            };
-            bool working = s is State.Checking or State.Installing or State.Starting or State.Stopping;
-            progress.Visible = working;
-            bool setupScreen = s is State.NeedsWsl or State.NeedsRestart;
-            foreach (var b in new[] { openBtn, startBtn, stopBtn, backupBtn, moreBtn }) b.Visible = !setupScreen;
-            wslBtn.Visible = s == State.NeedsWsl;
-            restartBtn.Visible = s == State.NeedsRestart;
-            openBtn.Enabled = s == State.Running;
-            backupBtn.Enabled = s == State.Running;
+            state = s; status.Text = headline; hint.Text = explain;
+            status.ForeColor = s == State.Running ? Color.FromArgb(20, 120, 50) : s == State.Error ? Color.FromArgb(180, 30, 30) : Color.FromArgb(30, 30, 30);
+            progress.Visible = s is State.Checking or State.Starting or State.Stopping;
+            openBtn.Enabled = backupBtn.Enabled = s == State.Running;
             startBtn.Enabled = s is State.Stopped or State.Error;
             stopBtn.Enabled = s is State.Running or State.Starting or State.Error;
             var t = "AmCAT: " + headline;
@@ -290,10 +305,10 @@ namespace AmCAT.Launcher
         void Log(string line)
         {
             try { File.AppendAllText(Paths.LogFile, DateTime.Now.ToString("HH:mm:ss ") + line + Environment.NewLine); } catch { }
-            if (IsDisposed) return;
+            if (IsDisposed || !IsHandleCreated) return;
             if (InvokeRequired) { BeginInvoke(new Action(() => Log(line))); return; }
             if (log.TextLength > 200000) log.Text = log.Text.Substring(100000);
-            log.AppendText(line + Environment.NewLine);
+            log.AppendText(DateTime.Now.ToString("HH:mm:ss ") + line + Environment.NewLine);
         }
 
         void ShowWindow()
@@ -313,261 +328,195 @@ namespace AmCAT.Launcher
         }
 
         static string Q(string s) => "\"" + s + "\"";
+        static string Fwd(string p) => p.Replace('\\', '/');
+        static ulong RamMb => new Microsoft.VisualBasic.Devices.ComputerInfo().TotalPhysicalMemory / (1024 * 1024);
 
-        // ---------- checks and setup ----------
-        bool WslReady(out string why)
+        static int FreePort(params int[] candidates)
         {
-            why = "";
-            if (!File.Exists(Shell.WslExe)) { why = "wsl.exe is missing"; return false; }
-            var (code, output) = Shell.Wsl("--status", 30000);
-            Log("> wsl --status (exit " + code + ")");
-            foreach (var l in output.Split('\n').Where(l => l.Trim().Length > 0).Take(8)) Log("  " + l.Trim());
-            if (code == 0) return true;
-            why = output.Trim();
+            var busyPorts = new HashSet<int>(IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners().Select(e => e.Port));
+            foreach (var p in candidates) if (!busyPorts.Contains(p)) return p;
+            for (int p = candidates.Last() + 1; p < 65000; p++) if (!busyPorts.Contains(p)) return p;
+            return 0;
+        }
+
+        bool Get(string u, out string body)
+        {
+            body = null;
+            try
+            {
+                var r = http.GetAsync(u).Result;
+                body = r.Content.ReadAsStringAsync().Result;
+                return r.IsSuccessStatusCode;
+            }
+            catch { return false; }
+        }
+
+        bool WaitFor(string what, Func<bool> ok, Service svc, int seconds)
+        {
+            var sw = Stopwatch.StartNew();
+            while (sw.Elapsed.TotalSeconds < seconds)
+            {
+                if (ok()) return true;
+                if (!svc.Running)
+                {
+                    Log($"{svc.Name} stopped while starting (exit code {svc.ExitCode}). Last lines:");
+                    foreach (var l in svc.Tail(20)) Log("  " + Short(l));
+                    return false;
+                }
+                Thread.Sleep(1000);
+            }
+            Log($"{what} did not become ready within {seconds} seconds. Last lines of {svc.Name}:");
+            foreach (var l in svc.Tail(20)) Log("  " + Short(l));
             return false;
         }
 
-        bool DistroExists()
+        Dictionary<string, string> ApiEnv() => new Dictionary<string, string>
         {
-            var (code, output) = Shell.Wsl("--list --quiet", 30000);
-            return code == 0 && output.Split('\n').Any(l => l.Trim().Equals(Paths.Distro, StringComparison.OrdinalIgnoreCase));
-        }
+            ["amcat4_elastic_host"] = $"http://127.0.0.1:{esPort}",
+            ["amcat4_host"] = url,
+            ["amcat4_auth"] = "no_auth",
+            ["FORWARDED_ALLOW_IPS"] = "*",
+            ["PYTHONUNBUFFERED"] = "1",
+            ["PYTHONIOENCODING"] = "utf-8",
+        };
 
-        void CheckAndStart()
-        {
-            SetState(State.Checking, "Checking this PC...", "");
-            Log("AmCAT launcher " + Application.ProductVersion + " on " + Environment.OSVersion.VersionString);
-
-            // Memory and disk
-            ulong ramMb = new Microsoft.VisualBasic.Devices.ComputerInfo().TotalPhysicalMemory / (1024 * 1024);
-            var drive = new DriveInfo(Path.GetPathRoot(Paths.AppData));
-            long freeGb = drive.AvailableFreeSpace / (1024L * 1024 * 1024);
-            Log($"Memory: {ramMb / 1024.0:0.0} GB, free disk on {drive.Name}: {freeGb} GB");
-            if (ramMb < 6 * 1024)
-            {
-                SetState(State.Error, "This PC has too little memory for AmCAT", $"AmCAT needs at least 8 GB of memory; this PC has {ramMb / 1024.0:0.0} GB. You can use the AmCAT server of your university instead.");
-                return;
-            }
-            if (freeGb < 10)
-            {
-                SetState(State.Error, "Not enough free disk space", $"AmCAT needs about 10 GB free on {drive.Name}; there is {freeGb} GB. Free some space and click Start.");
-                return;
-            }
-
-            // WSL
-            if (!WslReady(out var why))
-            {
-                if (why.IndexOf("policy", StringComparison.OrdinalIgnoreCase) >= 0 || why.IndexOf("disabled by", StringComparison.OrdinalIgnoreCase) >= 0)
-                {
-                    SetState(State.Error, "Your organisation has blocked WSL", "AmCAT needs the Windows Subsystem for Linux (WSL2). Ask your IT department to allow it; use More... > Copy diagnostic report and send it to them.");
-                    return;
-                }
-                SetState(State.NeedsWsl, "One-time step: turn on WSL",
-                    "AmCAT runs inside the Windows Subsystem for Linux (WSL2). Turning it on needs an administrator once, and then a restart of the PC. After the restart AmCAT continues by itself.");
-                ShowWindow();
-                return;
-            }
-
-            // Engine
-            if (!DistroExists())
-            {
-                if (!File.Exists(Paths.EngineTar))
-                {
-                    SetState(State.Error, "The AmCAT engine file is missing", "Reinstall AmCAT. Missing file: " + Paths.EngineTar);
-                    return;
-                }
-                SetState(State.Installing, "Setting up the AmCAT engine (one time)...", "This takes about a minute.");
-                Directory.CreateDirectory(Paths.EngineDir);
-                var importOut = new StringBuilder();
-                int code = Shell.Run(Shell.WslExe, $"--import {Paths.Distro} {Q(Paths.EngineDir)} {Q(Paths.EngineTar)} --version 2", l => { Log(l); importOut.AppendLine(l); }, 15 * 60 * 1000);
-                var io = importOut.ToString();
-                if (code != 0 && (io.Contains("HCS_E_HYPERV_NOT_INSTALLED") || io.Contains("Virtual Machine Platform") || io.Contains("restart") || io.Contains("reboot")))
-                {
-                    SetState(State.NeedsRestart, "Restart the PC to finish turning on WSL", "WSL is installed but Windows needs a restart before AmCAT can use it. If you already restarted, virtualisation may be switched off in the BIOS.");
-                    ShowWindow();
-                    return;
-                }
-                if (code != 0 || !DistroExists())
-                {
-                    var hintText = "The engine could not be set up (exit " + code + ").";
-                    if (code != 0) hintText += " If the details mention virtualisation, switch it on in the BIOS. Use More... > Copy diagnostic report to ask for help.";
-                    SetState(State.Error, "Setting up the AmCAT engine failed", hintText);
-                    return;
-                }
-                Log("AmCAT engine installed in " + Paths.EngineDir);
-            }
-
-            StartAmcat();
-        }
-
-        void InstallWsl()
-        {
-            SetState(State.Installing, "Turning on WSL...", "Windows asks for an administrator. Click Yes, or ask someone with an administrator account to type their password.");
-            Log("> wsl --install --no-distribution (as administrator)");
-            try
-            {
-                var psi = new ProcessStartInfo(Shell.WslExe, "--install --no-distribution") { UseShellExecute = true, Verb = "runas" };
-                using var p = Process.Start(psi);
-                p.WaitForExit();
-                Log("wsl --install finished with exit code " + p.ExitCode);
-                if (p.ExitCode != 0)
-                {
-                    SetState(State.NeedsWsl, "Turning on WSL did not finish", "WSL reported code " + p.ExitCode + ". Try again, or ask your IT department to turn on 'Windows Subsystem for Linux' and 'Virtual Machine Platform'.");
-                    return;
-                }
-            }
-            catch (System.ComponentModel.Win32Exception)
-            {
-                SetState(State.NeedsWsl, "The administrator step was cancelled", "AmCAT cannot run without WSL. Click the button again when an administrator is available.");
-                return;
-            }
-            // Windows needs a restart before WSL2 can run; continue after the restart.
-            try
-            {
-                using var k = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\RunOnce");
-                k.SetValue("AmCAT", Q(Application.ExecutablePath));
-            }
-            catch (Exception ex) { Log("Could not register restart continuation: " + ex.Message); }
-            SetState(State.NeedsRestart, "Restart the PC to finish turning on WSL", "Save your work in other programs first. AmCAT opens again by itself after the restart and continues the setup.");
-        }
-
-        void RestartPc()
-        {
-            if (MessageBox.Show(this, "Restart the PC now? Save your work in other programs first.", "AmCAT", MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
-            try
-            {
-                using var k = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\RunOnce");
-                k.SetValue("AmCAT", Q(Application.ExecutablePath));
-            }
-            catch (Exception ex) { Log("Could not register restart continuation: " + ex.Message); }
-            Process.Start(new ProcessStartInfo("shutdown.exe", "/r /t 5 /c \"Restarting to finish turning on WSL for AmCAT\"") { UseShellExecute = false, CreateNoWindow = true });
-        }
-
-        int ChoosePort()
-        {
-            var listening = new HashSet<int>(IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners().Select(e => e.Port));
-            foreach (var p in new[] { 80, 8080, 8081, 8180, 8280, 18080 })
-                if (!listening.Contains(p)) return p;
-            return 18081;
-        }
-
-        void EnsureKeepAlive()
-        {
-            // WSL stops a distro when no Windows process uses it; this hidden process keeps it running.
-            if (keepAlive != null && !keepAlive.HasExited) return;
-            var psi = new ProcessStartInfo(Shell.WslExe, $"-d {Paths.Distro} -u root -- sleep infinity") { UseShellExecute = false, CreateNoWindow = true };
-            keepAlive = Process.Start(psi);
-        }
-
-        void StopKeepAlive()
-        {
-            try { if (keepAlive != null && !keepAlive.HasExited) keepAlive.Kill(); } catch { }
-            keepAlive = null;
-        }
-
+        // ---------- start / stop ----------
         void StartAmcat()
         {
-            SetState(State.Starting, "Starting AmCAT...", "The first start downloads AmCAT (about 1 GB) and can take several minutes. Later starts take about a minute.");
-            EnsureKeepAlive();
-            Thread.Sleep(1500);
+            SetState(State.Checking, "Checking this PC...", "");
+            Log("AmCAT launcher " + Application.ProductVersion + " | " + Environment.OSVersion.VersionString + " | installed in " + Paths.InstallDir);
+            foreach (var f in new[] { Paths.Python, Paths.Caddy, Path.Combine(Paths.ElasticHome, "bin", "elasticsearch.bat") })
+                if (!File.Exists(f)) { SetState(State.Error, "AmCAT is not installed completely", "Reinstall AmCAT. Missing: " + f); return; }
 
-            // If AmCAT is already up (e.g. launcher restarted), only reconnect.
-            string alreadyUrl = null;
-            Shell.Ctl("status", l => { if (l.StartsWith("RESULT url=")) alreadyUrl = l.Substring(11); });
+            ulong ram = RamMb;
+            var drive = new DriveInfo(Path.GetPathRoot(Paths.AppData));
+            long freeGb = drive.AvailableFreeSpace / (1024L * 1024 * 1024);
+            Log($"Memory {ram / 1024.0:0.0} GB, free disk on {drive.Name} {freeGb} GB");
+            if (ram < 4 * 1024) { SetState(State.Error, "This PC has too little memory for AmCAT", $"AmCAT needs at least 4 GB of memory, better 8 GB; this PC has {ram / 1024.0:0.0} GB."); return; }
+            if (freeGb < 3) { SetState(State.Error, "Not enough free disk space", $"AmCAT needs a few GB free on {drive.Name}; there is {freeGb} GB. Free some space and click Start."); return; }
 
-            if (alreadyUrl == null)
+            StopAll();
+            webPort = FreePort(80, 8080, 8081, 8180);
+            apiPort = FreePort(5000, 5001, 5100, 5200);
+            esPort = FreePort(9200, 9201, 9202, 9210);
+            url = webPort == 80 ? "http://localhost" : $"http://localhost:{webPort}";
+            string heap = ram >= 16 * 1024 ? "2g" : "1g";
+            Log($"Ports: web {webPort}, server {apiPort}, search {esPort}; search memory {heap}");
+
+            // 1. Elasticsearch
+            SetState(State.Starting, "Starting the search engine...", "This takes about half a minute; the very first start a bit longer.");
+            string esData = Path.Combine(Paths.DataDir, "elasticsearch"), esSnap = Path.Combine(Paths.DataDir, "snapshots"), esTmp = Path.Combine(Paths.DataDir, "tmp");
+            foreach (var d in new[] { esData, esSnap, esTmp }) Directory.CreateDirectory(d);
+            var esArgs = string.Join(" ", new[]
             {
-                int port = ChoosePort();
-                ulong ramMb = new Microsoft.VisualBasic.Devices.ComputerInfo().TotalPhysicalMemory / (1024 * 1024);
-                string esMem = ramMb >= 16 * 1024 ? "2g" : "1g";
-                Log($"Using port {port}, Elasticsearch memory {esMem}");
-                Shell.Ctl($"configure AMCAT_PORT={port} ELASTIC_MEMORY={esMem}", Log, 60000);
-            }
-
-            string newUrl = alreadyUrl;
-            string lastError = null;
-            int code = alreadyUrl != null ? 0 : Shell.Ctl("start", l =>
+                "path.data=" + esData, "path.logs=" + Path.Combine(Paths.LogDir, "elasticsearch-internal"), "path.repo=" + esSnap,
+                "http.host=127.0.0.1", "http.port=" + esPort, "transport.host=127.0.0.1", "transport.port=" + FreePort(9300, 9301, 9302),
+                "discovery.type=single-node", "xpack.security.enabled=false", "xpack.ml.enabled=false",
+                "cluster.routing.allocation.disk.threshold_enabled=false", "ingest.geoip.downloader.enabled=false",
+            }.Select(a => "-E " + Q(a)));
+            elastic.Start("cmd.exe", "/d /c \"" + Q(Path.Combine(Paths.ElasticHome, "bin", "elasticsearch.bat")) + " " + esArgs + "\"", Paths.ElasticHome,
+                new Dictionary<string, string> { ["ES_JAVA_OPTS"] = $"-Xms{heap} -Xmx{heap}", ["ES_TMPDIR"] = esTmp, ["ES_JAVA_HOME"] = "", ["JAVA_HOME"] = "" });
+            if (!WaitFor("The search engine", () => Get($"http://127.0.0.1:{esPort}/_cluster/health", out var b) && !b.Contains("\"red\""), elastic, 240))
             {
-                Log(l);
-                if (l.StartsWith("STATUS pulling")) SetState(State.Starting, "Downloading AmCAT...", "The first start downloads about 1 GB. This can take several minutes.");
-                if (l.StartsWith("STATUS starting")) SetState(State.Starting, "Starting AmCAT...", "Waiting for the search engine and the AmCAT server to be ready.");
-                if (l.StartsWith("RESULT url=")) newUrl = l.Substring(11);
-                if (l.StartsWith("ERROR ")) lastError = l.Substring(6);
-            });
-
-            if (code == 0 && newUrl != null)
-            {
-                url = newUrl;
-                SetState(State.Running, "AmCAT is running", "Open " + url + " in your browser, or click Open AmCAT. Only this PC can reach it. Closing this window keeps AmCAT running in the tray.");
-                if (!browserOpenedThisRun) { browserOpenedThisRun = true; OpenBrowser(); }
+                Fail("The search engine did not start", "This is often caused by too little free memory or by antivirus software. See the details below.");
                 return;
             }
-            string explain = lastError switch
+            Log("Search engine ready.");
+
+            // 2. AmCAT server
+            SetState(State.Starting, "Starting the AmCAT server...", "");
+            api.Start(Paths.Python, Q(Path.Combine(Paths.AppDir, "run_amcat.py")) + " " + apiPort, Paths.DataDir, ApiEnv());
+
+            // 3. Web server
+            web.Start(Paths.Caddy, "run --config " + Q(Path.Combine(Paths.AppDir, "Caddyfile")) + " --adapter caddyfile", Paths.DataDir,
+                new Dictionary<string, string>
+                {
+                    ["AMCAT_PORT"] = webPort.ToString(), ["AMCAT_API_PORT"] = apiPort.ToString(), ["AMCAT_UI_DIR"] = Fwd(Path.Combine(Paths.AppDir, "ui")),
+                    ["XDG_DATA_HOME"] = Path.Combine(Paths.DataDir, "web"), ["XDG_CONFIG_HOME"] = Path.Combine(Paths.DataDir, "web"),
+                });
+            if (!WaitFor("The AmCAT server", () => Get($"{url}/api/config", out _), api, 180) || !web.Running)
             {
-                string e when e.StartsWith("pull") => "AmCAT could not be downloaded. Check the internet connection (and VPN or proxy), then click Start.",
-                string e when e.StartsWith("docker") => "The container engine inside AmCAT did not start. Click Start to try again; if it keeps failing, use More... > Copy diagnostic report.",
-                string e when e.StartsWith("health") => "AmCAT started but did not answer. This often means too little free memory. Close other programs and click Start.",
-                _ => "Click Start to try again. If it keeps failing, use More... > Copy diagnostic report and send it to the AmCAT team.",
-            };
-            SetState(State.Error, "AmCAT did not start", explain);
+                Fail("The AmCAT server did not start", "See the details below. Use More... > Copy diagnostic report to ask for help.");
+                return;
+            }
+
+            SetState(State.Running, "AmCAT is running", $"Open {url} in your browser, or click Open AmCAT. Only this PC can reach it. Closing this window keeps AmCAT running in the tray; use Quit in the tray menu to stop it.");
+            Log("AmCAT is running at " + url);
+            if (!browserOpenedThisRun) { browserOpenedThisRun = true; OpenBrowser(); }
+        }
+
+        void Fail(string headline, string explain)
+        {
+            StopAll();
+            SetState(State.Error, headline, explain);
             ShowWindow();
         }
+
+        void StopAll() { web.Stop(); api.Stop(); elastic.Stop(); }
 
         void StopAmcat()
         {
             SetState(State.Stopping, "Stopping AmCAT...", "");
-            if (DistroExists())
-            {
-                Shell.Ctl("stop", Log, 120000);
-                StopKeepAlive();
-                Shell.Run(Shell.WslExe, $"--terminate {Paths.Distro}", Log, 60000);
-            }
+            StopAll();
+            Log("AmCAT stopped.");
             SetState(State.Stopped, "AmCAT is stopped", "Click Start to start it again. Your projects are kept.");
         }
 
+        // ---------- tools ----------
         void Backup()
         {
             var dir = Path.Combine(Paths.BackupRoot, DateTime.Now.ToString("yyyy-MM-dd_HHmm"));
             Directory.CreateDirectory(dir);
-            var prev = state;
-            SetState(State.Starting, "Backing up all projects...", "Writing to " + dir);
-            var (c, linuxPath) = Shell.Wsl($"-d {Paths.Distro} -u root -- wslpath -a {Q(dir.Replace("\\", "\\\\"))}", 30000);
-            linuxPath = linuxPath.Trim();
-            string result = null;
-            int code = Shell.Ctl("backup " + Q(linuxPath), l => { Log(l); if (l.StartsWith("RESULT ")) result = l; });
-            if (code == 0)
+            SetState(State.Running, "Backing up all projects...", "Writing to " + dir);
+            if (!Get($"{url}/api/index?show_all=true", out var list)) { SetState(State.Running, "Backup failed", "AmCAT did not list its projects. Is it running?"); return; }
+            var ids = Regex.Matches(list, "\"id\"\\s*:\\s*\"([^\"]+)\"").Cast<Match>().Select(m => m.Groups[1].Value).Distinct().ToList();
+            int ok = 0;
+            using var client = new HttpClient(new HttpClientHandler { UseProxy = false }) { Timeout = TimeSpan.FromMinutes(30) };
+            foreach (var ix in ids)
             {
-                SetState(State.Running, "Backup finished", (result ?? "") + "  Folder: " + dir);
-                Process.Start("explorer.exe", Q(dir));
+                Log("Exporting project " + ix + "...");
+                try
+                {
+                    var bytes = client.GetByteArrayAsync($"{url}/api/index/{Uri.EscapeDataString(ix)}/download").Result;
+                    File.WriteAllBytes(Path.Combine(dir, ix + ".ndjson.gz"), bytes);
+                    ok++;
+                }
+                catch (Exception ex) { Log("Could not export " + ix + ": " + ex.GetBaseException().Message); }
             }
-            else SetState(State.Running, "Backup failed", "See the details below. AmCAT is still running.");
+            SetState(State.Running, "Backup finished", $"{ok} of {ids.Count} projects saved in {dir}. AmCAT can import these files again.");
+            Log($"Backup: {ok} of {ids.Count} projects saved in {dir}");
+            Process.Start("explorer.exe", Q(dir));
         }
 
         void TestData()
         {
-            Log("Loading test data (this takes a minute)...");
-            int code = Shell.Ctl("testdata", Log);
-            Log(code == 0 ? "Test data loaded: open AmCAT and look for the project 'state_of_the_union'." : "Loading test data failed.");
-        }
-
-        void ShowLogs()
-        {
-            ShowWindow();
-            Log("----- AmCAT logs (last 200 lines) -----");
-            Shell.Ctl("logs 200", Log, 60000);
+            if (state != State.Running) { Log("Start AmCAT first."); return; }
+            Log("Loading test data (State of the Union speeches)...");
+            var psi = new ProcessStartInfo(Paths.Python, "-m amcat4 create-test-index")
+            {
+                UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = Paths.DataDir,
+                RedirectStandardOutput = true, RedirectStandardError = true,
+            };
+            foreach (var kv in ApiEnv()) psi.EnvironmentVariables[kv.Key] = kv.Value;
+            using var p = Process.Start(psi);
+            var err = p.StandardError.ReadToEndAsync(); var outp = p.StandardOutput.ReadToEndAsync();
+            p.WaitForExit();
+            if (p.ExitCode == 0) Log("Test data loaded: open AmCAT and look for the project 'State of the Union Speeches'.");
+            else { Log("Loading test data failed:"); foreach (var l in (outp.Result + err.Result).Split('\n').Reverse().Take(15).Reverse()) Log("  " + l.TrimEnd()); }
         }
 
         void CopyDiagnostics()
         {
             var sb = new StringBuilder();
             sb.AppendLine("AmCAT diagnostic report " + DateTime.Now.ToString("yyyy-MM-dd HH:mm"));
-            sb.AppendLine("Launcher " + Application.ProductVersion + " | " + Environment.OSVersion.VersionString + " | 64-bit OS: " + Environment.Is64BitOperatingSystem);
-            sb.AppendLine("Memory MB: " + new Microsoft.VisualBasic.Devices.ComputerInfo().TotalPhysicalMemory / (1024 * 1024));
-            sb.AppendLine("State: " + state + " | " + status.Text);
-            sb.AppendLine("== wsl --version"); sb.AppendLine(Shell.Wsl("--version", 30000).output);
-            sb.AppendLine("== wsl --status"); sb.AppendLine(Shell.Wsl("--status", 30000).output);
-            sb.AppendLine("== wsl --list --verbose"); sb.AppendLine(Shell.Wsl("--list --verbose", 30000).output);
-            if (DistroExists()) { sb.AppendLine("== engine"); Shell.Ctl("diag", l => sb.AppendLine(l), 120000); }
+            sb.AppendLine("Launcher " + Application.ProductVersion + " (native) | " + Environment.OSVersion.VersionString + " | memory MB " + RamMb);
+            sb.AppendLine($"State: {state} | {status.Text} | url {url} | ports web {webPort} server {apiPort} search {esPort}");
+            sb.AppendLine("Listening ports: " + string.Join(",", IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners().Select(e => e.Port).Distinct().OrderBy(p => p).Take(60)));
+            foreach (var s in new[] { elastic, api, web })
+            {
+                sb.AppendLine($"== {s.Name} (running: {s.Running}, exit: {s.ExitCode})");
+                foreach (var l in s.Tail(40)) sb.AppendLine(Short(l));
+            }
             sb.AppendLine("== launcher log (last 60 lines)");
             try { foreach (var l in File.ReadAllLines(Paths.LogFile).Reverse().Take(60).Reverse()) sb.AppendLine(l); } catch { }
             var text = sb.ToString();
@@ -583,35 +532,24 @@ namespace AmCAT.Launcher
 
         static bool AutoStart
         {
-            get
-            {
-                using var k = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run");
-                return k?.GetValue("AmCAT") != null;
-            }
+            get { using var k = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run"); return k?.GetValue("AmCAT") != null; }
             set
             {
                 using var k = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run");
-                if (value) k.SetValue("AmCAT", Q(Application.ExecutablePath) + " --minimized");
-                else k.DeleteValue("AmCAT", false);
+                if (value) k.SetValue("AmCAT", Q(Application.ExecutablePath) + " --minimized"); else k.DeleteValue("AmCAT", false);
             }
         }
 
         void Quit()
         {
-            quitting = true;
-            tray.Visible = false;
-            Hide();
-            Task.Run(() =>
-            {
-                try { busy.Wait(5000); } catch { }
-                try { if (DistroExists()) { Shell.Ctl("stop", Log, 120000); Shell.Run(Shell.WslExe, $"--terminate {Paths.Distro}", Log, 60000); } } catch { }
-                StopKeepAlive();
-            }).ContinueWith(_ => BeginInvoke(new Action(Application.Exit)));
+            quitting = true; tray.Visible = false; Hide();
+            Task.Run(() => { try { busy.Wait(3000); } catch { } StopAll(); })
+                .ContinueWith(_ => BeginInvoke(new Action(Application.Exit)));
         }
 
         protected override void Dispose(bool disposing)
         {
-            if (disposing) { tray.Dispose(); showPoll.Dispose(); }
+            if (disposing) { tray.Dispose(); showPoll.Dispose(); watch.Dispose(); }
             base.Dispose(disposing);
         }
     }
