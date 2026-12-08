@@ -1,0 +1,78 @@
+# AmCAT 4.2.11 stack for the Docker Desktop, Rancher Desktop and Podman Desktop routes (same as in the Linux engine;
+# full image names so Podman does not have to ask which registry to use).
+# Based on ccs-amsterdam/amcat4 v4.2.11 deploy/docker-compose.yml, with three changes:
+#  1. the web port is bound to 127.0.0.1 only (only this PC can reach AmCAT),
+#  2. port 443 is dropped (no TLS on localhost), the port number comes from AMCAT_PORT,
+#  3. no profiles, versions pinned in .env.
+name: amcat
+services:
+  caddy:
+    image: docker.io/ccsamsterdam/amcat4_frontend:${AMCAT4_VERSION}
+    container_name: katty
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${AMCAT_PORT:-80}:80"
+    environment:
+      - AMCAT4_URL=${AMCAT4_URL}
+    volumes:
+      - caddy_data:/data
+      - caddy_config:/config
+    networks: [amcat-net]
+    depends_on: [api]
+
+  api:
+    image: docker.io/ccsamsterdam/amcat4_backend:${AMCAT4_VERSION}
+    container_name: amcat4
+    restart: unless-stopped
+    networks: [amcat-net]
+    environment:
+      - amcat4_elastic_host=http://elasticsearch:9200
+      - amcat4_host=${AMCAT4_URL}
+      - FORWARDED_ALLOW_IPS=*
+      - amcat4_auth=${amcat4_auth:-no_auth}
+      - amcat4_admin_email
+    depends_on:
+      elasticsearch:
+        condition: service_healthy
+
+  elasticsearch-init:
+    image: docker.io/library/busybox:1.36
+    user: root
+    command: chown -R 1000:0 /snapshots
+    volumes:
+      - snapshot_data:/snapshots
+
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:${ELASTIC_VERSION}
+    container_name: amcat-elastic
+    depends_on:
+      elasticsearch-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    ulimits:
+      memlock: {soft: -1, hard: -1}
+      nofile: {soft: 65536, hard: 65536}
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s http://localhost:9200/_cluster/health | grep -vq '\"status\":\"red\"'"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+    networks: [amcat-net]
+    environment:
+      - discovery.type=single-node
+      - bootstrap.memory_lock=true
+      - xpack.security.enabled=false
+      - ES_JAVA_OPTS=-Xms${ELASTIC_MEMORY:-1g} -Xmx${ELASTIC_MEMORY:-1g}
+      - path.repo=/usr/share/elasticsearch/data/snapshots
+    volumes:
+      - elasticsearch_data:/usr/share/elasticsearch/data:rw
+      - snapshot_data:/usr/share/elasticsearch/data/snapshots:rw
+
+networks:
+  amcat-net:
+
+volumes:
+  elasticsearch_data:
+  snapshot_data:
+  caddy_data:
+  caddy_config:

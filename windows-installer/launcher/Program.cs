@@ -1,7 +1,8 @@
-// AmCAT launcher (prototype 0.3): one launcher, two routes.
+// AmCAT launcher (prototype 0.4): one launcher, five routes.
 //  - Simple route (default): AmCAT runs directly on Windows; no WSL, no administrator.
 //  - Linux route (WSL): AmCAT runs in containers inside its own WSL2 Linux ("AmCAT engine");
 //    needs WSL once (administrator + restart). Needed later for the PostgreSQL version of AmCAT.
+//  - Docker Desktop / Rancher Desktop / Podman Desktop routes: the official AmCAT containers in an app the user already has.
 // The route is chosen under More... and remembered in %LOCALAPPDATA%\AmCAT\route.txt.
 // Runs AmCAT directly on Windows, without WSL, Docker or administrator rights:
 //   Elasticsearch (bundled Java)  ->  AmCAT server (bundled Python)  ->  web server (Caddy) on http://localhost
@@ -59,6 +60,7 @@ namespace AmCAT.Launcher
         public static string ShowRequestFile => Path.Combine(AppData, "show.request");
         public static string EngineTar => Path.Combine(InstallDir, "engine", "amcat-engine.tar.gz");
         public static string WslEngineDir => Path.Combine(AppData, "wsl-engine");
+        public static string DockerDir => Path.Combine(AppData, "docker");
         public static string RouteFile => Path.Combine(AppData, "route.txt");
         public const string Distro = "AmCAT";
         public static string BackupRoot => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "AmCAT backups");
@@ -210,7 +212,7 @@ namespace AmCAT.Launcher
         }
     }
 
-    enum State { Checking, NeedsWsl, NeedsRestart, Installing, Stopped, Starting, Running, Stopping, Error }
+    enum State { Checking, NeedsDocker, NeedsWsl, NeedsRestart, Installing, Stopped, Starting, Running, Stopping, Error }
 
     class MainForm : Form
     {
@@ -219,10 +221,10 @@ namespace AmCAT.Launcher
         readonly Label title = new Label(), status = new Label(), hint = new Label();
         readonly ProgressBar progress = new ProgressBar();
         readonly Button openBtn = new Button(), startBtn = new Button(), stopBtn = new Button(), backupBtn = new Button(), moreBtn = new Button();
-        readonly Button wslBtn = new Button(), restartBtn = new Button();
+        readonly Button wslBtn = new Button(), restartBtn = new Button(), dockerBtn = new Button();
+        readonly Dictionary<string, ToolStripMenuItem> routeItems = new Dictionary<string, ToolStripMenuItem>();
         readonly TextBox log = new TextBox();
         Process keepAlive;
-        ToolStripMenuItem routeItem;
         readonly ContextMenuStrip moreMenu = new ContextMenuStrip();
         readonly System.Windows.Forms.Timer showPoll = new System.Windows.Forms.Timer(), watch = new System.Windows.Forms.Timer();
         readonly Service elastic = new Service("elasticsearch"), api = new Service("amcat-server"), web = new Service("web");
@@ -303,9 +305,15 @@ namespace AmCAT.Launcher
             moreMenu.Items.Add("Open log folder", null, (s, e) => Process.Start("explorer.exe", Q(Paths.LogDir)));
             moreMenu.Items.Add("Open backups folder", null, (s, e) => { Directory.CreateDirectory(Paths.BackupRoot); Process.Start("explorer.exe", Q(Paths.BackupRoot)); });
             moreMenu.Items.Add(new ToolStripSeparator());
-            routeItem = new ToolStripMenuItem("Use the Linux engine (WSL)") { Checked = Route == "wsl", CheckOnClick = false };
-            routeItem.Click += (s, e) => SwitchRoute();
-            moreMenu.Items.Add(routeItem);
+            var routeMenu = new ToolStripMenuItem("Change how AmCAT runs");
+            foreach (var (key, label) in new[] { ("simple", "Simple: directly on Windows (no WSL, no Docker)"), ("wsl", "Linux engine (WSL, Docker Engine inside)"), ("docker", "Docker Desktop (already installed)"), ("rancher", "Rancher Desktop (already installed, free)"), ("podman", "Podman Desktop (already installed, free)") })
+            {
+                var item = new ToolStripMenuItem(label) { Checked = Route == key };
+                item.Click += (s, e) => SwitchRoute(key);
+                routeItems[key] = item;
+                routeMenu.DropDownItems.Add(item);
+            }
+            moreMenu.Items.Add(routeMenu);
             var autostart = new ToolStripMenuItem("Start AmCAT when I log in") { Checked = AutoStart, CheckOnClick = true };
             autostart.CheckedChanged += (s, e) => AutoStart = autostart.Checked;
             moreMenu.Items.Add(autostart);
@@ -318,7 +326,9 @@ namespace AmCAT.Launcher
             wslBtn.Click += (s, e) => RunBusy(InstallWsl);
             restartBtn.Text = "Restart the PC now"; restartBtn.Size = new Size(200, 36); restartBtn.Location = new Point(22, 172);
             restartBtn.Click += (s, e) => RestartPc();
-            Controls.AddRange(new Control[] { title, status, hint, progress, wslBtn, restartBtn, log });
+            dockerBtn.Text = "Download Docker Desktop"; dockerBtn.Size = new Size(230, 36); dockerBtn.Location = new Point(22 + 140 + 8 + 120 + 8 + 120 + 8, 172);
+            dockerBtn.Click += (s, e) => { try { Process.Start(new ProcessStartInfo(AppDownload(Route)) { UseShellExecute = true }); } catch { } };
+            Controls.AddRange(new Control[] { title, status, hint, progress, wslBtn, restartBtn, dockerBtn, log });
 
             tray.Icon = Icon; tray.Text = "AmCAT"; tray.Visible = true;
             var trayMenu = new ContextMenuStrip();
@@ -360,10 +370,12 @@ namespace AmCAT.Launcher
             bool setup = s is State.NeedsWsl or State.NeedsRestart;
             foreach (var b in new[] { openBtn, startBtn, stopBtn, backupBtn }) b.Visible = !setup;
             wslBtn.Visible = s == State.NeedsWsl; restartBtn.Visible = s == State.NeedsRestart;
+            dockerBtn.Visible = s == State.NeedsDocker; dockerBtn.Text = "Download " + AppName(Route);
+            if (s == State.NeedsDocker) startBtn.Enabled = true;
             startBtn.Enabled = s is State.Stopped or State.Error;
-            title.Text = Route == "wsl" ? "AmCAT  (Linux engine)" : "AmCAT";
+            title.Text = Route == "wsl" ? "AmCAT  (Linux engine)" : IsAppRoute(Route) ? "AmCAT  (" + AppName(Route) + ")" : "AmCAT";
             openBtn.Enabled = backupBtn.Enabled = s == State.Running;
-            startBtn.Enabled = s is State.Stopped or State.Error;
+            startBtn.Enabled = s is State.Stopped or State.Error or State.NeedsDocker;
             stopBtn.Enabled = s is State.Running or State.Starting or State.Error;
             var t = "AmCAT: " + headline;
             tray.Text = t.Length > 63 ? t.Substring(0, 63) : t;
@@ -450,28 +462,30 @@ namespace AmCAT.Launcher
         // ---------- start / stop ----------
         static string Route
         {
-            get { try { return File.ReadAllText(Paths.RouteFile).Trim(); } catch { return "simple"; } }
+            get { try { var r = File.ReadAllText(Paths.RouteFile).Trim().ToLowerInvariant(); return r == "wsl" || IsAppRoute(r) ? r : "simple"; } catch { return "simple"; } }
             set { File.WriteAllText(Paths.RouteFile, value); }
         }
 
         void StartAmcat()
         {
-            if (Route == "wsl") StartWslRoute(); else StartNative();
+            if (Route == "wsl") StartWslRoute(); else if (IsAppRoute(Route)) StartAppRoute(); else StartNative();
         }
 
-        void SwitchRoute()
+        void SwitchRoute(string to)
         {
-            string to = Route == "wsl" ? "simple" : "wsl";
-            string msg = to == "wsl"
-                ? "Switch to the Linux engine (WSL)?\n\nAmCAT will then run in containers inside its own Linux. If WSL is not on yet, Windows asks for an administrator once and then for a restart.\n\nProjects are not moved automatically: click Back up now first, then import the backup files in AmCAT after the switch."
-                : "Switch to the simple route (no WSL)?\n\nProjects are not moved automatically: click Back up now first, then import the backup files in AmCAT after the switch. The Linux engine and its data stay on this PC.";
+            if (to == Route) return;
+            string what = to == "wsl" ? "the Linux engine (WSL)" : IsAppRoute(to) ? AppName(to) : "the simple route (directly on Windows)";
+            string extra = to == "wsl" ? "If WSL is not on yet, Windows asks for an administrator once and then for a restart.\n\n"
+                : to == "rancher" || to == "podman" ? AppName(to) + " must be installed (free and open source).\n\n"
+                : to == "docker" ? "Docker Desktop must be installed. Its licence is free for personal use, education and small organisations, but large organisations and government bodies need a paid subscription.\n\n" : "";
+            var msg = $"Run AmCAT with {what}?\n\n{extra}Projects are not moved automatically: click Back up now first, then import the backup files in AmCAT after the switch.";
             if (MessageBox.Show(this, msg, "AmCAT", MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
             RunBusy(() =>
             {
                 StopEverything();
                 Route = to;
-                Invoke(new Action(() => routeItem.Checked = to == "wsl"));
-                Log("Route switched to: " + (to == "wsl" ? "Linux engine (WSL)" : "simple (no WSL)"));
+                Invoke(new Action(() => { foreach (var kv in routeItems) kv.Value.Checked = kv.Key == to; }));
+                Log("Route switched to: " + what);
                 browserOpenedThisRun = false;
                 StartAmcat();
             });
@@ -480,6 +494,7 @@ namespace AmCAT.Launcher
         void StopEverything()
         {
             StopAll();
+            if (IsAppRoute(Route) && EngineUp() && File.Exists(Path.Combine(Paths.DockerDir, ".env"))) Compose("stop", Log, 180000);
             if (keepAlive != null || Route == "wsl")
             {
                 try { if (WslInstalled() && DistroExists()) { Shell.Ctl("stop", Log, 120000); Shell.Run(Shell.WslExe, $"--terminate {Paths.Distro}", Log, 60000); } } catch { }
@@ -587,6 +602,158 @@ namespace AmCAT.Launcher
             if (MessageBox.Show(this, "Restart the PC now? Save your work in other programs first.", "AmCAT", MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
             try { using var k = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\RunOnce"); k.SetValue("AmCAT", Q(Application.ExecutablePath)); } catch { }
             Process.Start(new ProcessStartInfo("shutdown.exe", "/r /t 5 /c \"Restarting to finish turning on WSL for AmCAT\"") { UseShellExecute = false, CreateNoWindow = true });
+        }
+
+        // ---------- container-app routes: Docker Desktop, Rancher Desktop, Podman Desktop ----------
+        static bool IsAppRoute(string r) => r == "docker" || r == "rancher" || r == "podman";
+        static string AppName(string r) => r == "rancher" ? "Rancher Desktop" : r == "podman" ? "Podman Desktop" : "Docker Desktop";
+        static string AppDownload(string r) => r == "rancher" ? "https://rancherdesktop.io/"
+            : r == "podman" ? "https://podman-desktop.io/downloads/windows" : "https://docs.docker.com/desktop/setup/install/windows-install/";
+        static string PF => Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+        static string LAD => Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+
+        static string FirstFile(IEnumerable<string> cands) => cands.FirstOrDefault(c => { try { return File.Exists(c); } catch { return false; } });
+        static IEnumerable<string> OnPath(string exe)
+        {
+            foreach (var dir in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(';'))
+                if (dir.Trim().Length > 0) yield return Path.Combine(dir.Trim(), exe);
+        }
+
+        // The command line tool of the chosen app: docker.exe (Docker Desktop, Rancher Desktop with dockerd) or podman.exe.
+        static string CliExe
+        {
+            get
+            {
+                var r = Route;
+                if (r == "podman")
+                    return FirstFile(new[] { Path.Combine(PF, "RedHat", "Podman", "podman.exe"), Path.Combine(LAD, "Programs", "Podman", "podman.exe") }.Concat(OnPath("podman.exe")));
+                var own = r == "rancher"
+                    ? new[] { Path.Combine(LAD, "Programs", "Rancher Desktop", "resources", "resources", "win32", "bin", "docker.exe"), Path.Combine(PF, "Rancher Desktop", "resources", "resources", "win32", "bin", "docker.exe") }
+                    : new[] { Path.Combine(PF, "Docker", "Docker", "resources", "bin", "docker.exe"), Path.Combine(LAD, "Programs", "DockerDesktop", "resources", "bin", "docker.exe") };
+                return FirstFile(own.Concat(OnPath("docker.exe")));
+            }
+        }
+
+        static bool AppInstalled(string r) => r == "podman" ? CliExe != null
+            : r == "rancher" ? FirstFile(RancherApp) != null : CliExe != null;
+
+        static string[] RancherApp => new[] { Path.Combine(LAD, "Programs", "Rancher Desktop", "Rancher Desktop.exe"), Path.Combine(PF, "Rancher Desktop", "Rancher Desktop.exe") };
+        static string[] DockerApp => new[] { Path.Combine(PF, "Docker", "Docker", "Docker Desktop.exe"), Path.Combine(LAD, "Programs", "DockerDesktop", "Docker Desktop.exe") };
+
+        static int Cli(string args, Action<string> onLine, int timeoutMs = -1) => Shell.Run(CliExe, args, onLine, timeoutMs);
+
+        static int Compose(string cmd, Action<string> onLine, int timeoutMs = -1) =>
+            Cli($"compose -p amcat -f {Q(Path.Combine(Paths.DockerDir, "docker-compose.yml"))} --env-file {Q(Path.Combine(Paths.DockerDir, ".env"))} {cmd}", onLine, timeoutMs);
+
+        static bool EngineUp() => CliExe != null && Cli("info", null, 30000) == 0;
+
+        // Starts the app's engine if it is not running yet. Returns false if it does not come up.
+        bool BringEngineUp(string r, string app)
+        {
+            if (EngineUp()) return true;
+            SetState(State.Starting, $"Starting {app}...", "This can take a minute or two.");
+            if (r == "podman")
+            {
+                bool hasMachine = false;
+                Cli("machine list --format {{.Name}}", l => { if (l.Trim().Length > 0) hasMachine = true; }, 60000);
+                if (!hasMachine)
+                {
+                    SetState(State.Starting, "Preparing Podman (first time)...", "Podman downloads its small Linux system once. This can take several minutes.");
+                    if (Cli("machine init", Log) != 0) { Log("podman machine init failed."); return false; }
+                }
+                Cli("machine start", Log, 300000);
+            }
+            else
+            {
+                var exe = FirstFile(r == "rancher" ? RancherApp : DockerApp);
+                if (exe != null) { try { Process.Start(new ProcessStartInfo(exe) { UseShellExecute = true }); } catch (Exception ex) { Log($"Could not start {app}: " + ex.Message); } }
+            }
+            var sw = Stopwatch.StartNew();
+            while (sw.Elapsed.TotalSeconds < 300) { if (EngineUp()) return true; Thread.Sleep(3000); }
+            return false;
+        }
+
+        void StartAppRoute()
+        {
+            string r = Route, app = AppName(r);
+            SetState(State.Checking, $"Checking {app}...", "");
+            Log("Route: " + app);
+            if (!AppInstalled(r))
+            {
+                string lic = r == "docker"
+                    ? " Its licence is free for personal use, education and small organisations; large organisations and government bodies need a paid subscription."
+                    : " It is free and open source.";
+                SetState(State.NeedsDocker, $"{app} is not installed",
+                    $"Install {app} from its website, start it once, then click Start.{lic} Or switch to the simple route under More...");
+                ShowWindow();
+                return;
+            }
+            if (r == "rancher" && CliExe == null)
+            {
+                SetState(State.Error, "Rancher Desktop has no docker command",
+                    "In Rancher Desktop open Preferences > Container Engine and choose 'dockerd (moby)', then click Start here.");
+                ShowWindow(); return;
+            }
+            if (!BringEngineUp(r, app))
+            {
+                Cli("version", Log, 20000);
+                SetState(State.Error, $"{app} is not working",
+                    $"{app} is installed but its container engine does not answer. Open {app} and check that it runs; restart the PC if it hangs. " +
+                    (r == "rancher" ? "In Preferences > Container Engine choose 'dockerd (moby)'. " : "") + "Or switch to the simple route under More...");
+                ShowWindow();
+                return;
+            }
+            Log(app + " is running.");
+            if (Compose("version", Log, 60000) != 0)
+            {
+                SetState(State.Error, $"{app} has no compose support",
+                    r == "podman" ? "In Podman Desktop open Settings > Resources (or Extensions) and set up Compose, then click Start here."
+                                  : "Update " + app + " to a recent version, then click Start here.");
+                ShowWindow(); return;
+            }
+
+            Directory.CreateDirectory(Paths.DockerDir);
+            File.Copy(Path.Combine(Paths.AppDir, "docker-compose.yml"), Path.Combine(Paths.DockerDir, "docker-compose.yml"), true);
+            var envFile = Path.Combine(Paths.DockerDir, ".env");
+            string already = null;
+            Compose("ps -q", l => { if (l.Trim().Length > 0) already = "yes"; }, 30000);
+            // Podman runs containers without root inside its machine, where ports below 1024 are often not allowed.
+            int port = r == "podman" ? FreePort(8080, 8081, 8180, 8280) : FreePort(80, 8080, 8081, 8180);
+            if (already != null && File.Exists(envFile))
+            {
+                var m = Regex.Match(File.ReadAllText(envFile), @"AMCAT_PORT=(\d+)");
+                if (m.Success) port = int.Parse(m.Groups[1].Value);
+            }
+            url = port == 80 ? "http://localhost" : $"http://localhost:{port}";
+            File.WriteAllText(envFile,
+                "# Written by the AmCAT launcher.\r\nAMCAT4_VERSION=4.2.11\r\nELASTIC_VERSION=8.18.4\r\n" +
+                $"AMCAT_PORT={port}\r\nAMCAT4_URL={url}\r\nELASTIC_MEMORY={(RamMb >= 16 * 1024 ? "2g" : "1g")}\r\namcat4_auth=no_auth\r\n");
+
+            // Elasticsearch needs vm.max_map_count=262144 in the app's Linux VM (best effort).
+            if (r == "podman") Cli("machine ssh sudo sysctl -w vm.max_map_count=262144", Log, 120000);
+            else Cli("run --rm --privileged docker.io/library/busybox:1.36 sysctl -w vm.max_map_count=262144", Log, 120000);
+
+            SetState(State.Starting, "Downloading AmCAT...", "The first start downloads about 1 GB. This can take several minutes.");
+            if (Compose("pull", Log) != 0)
+            { SetState(State.Error, "AmCAT could not be downloaded", "Check the internet connection (and VPN or proxy), then click Start."); return; }
+            SetState(State.Starting, $"Starting AmCAT in {app}...", "Waiting for the search engine and the AmCAT server.");
+            if (Compose("up -d --remove-orphans", Log) != 0)
+            { Compose("ps -a", Log, 30000); SetState(State.Error, "AmCAT's containers did not start", $"See the details below. If containers stay at 'created', {app} itself is broken: restart it or the PC."); ShowWindow(); return; }
+            var t = Stopwatch.StartNew();
+            while (t.Elapsed.TotalMinutes < 6)
+            {
+                if (Get($"{url}/api/config", out _))
+                {
+                    SetState(State.Running, $"AmCAT is running ({app})", $"Open {url} in your browser, or click Open AmCAT. Only this PC can reach it.");
+                    Log("AmCAT is running at " + url);
+                    if (!browserOpenedThisRun) { browserOpenedThisRun = true; OpenBrowser(); }
+                    return;
+                }
+                Thread.Sleep(3000);
+            }
+            Compose("ps -a", Log, 30000); Compose("logs --tail 30", Log, 60000);
+            SetState(State.Error, "AmCAT did not answer", $"The containers run but AmCAT did not answer within 6 minutes. This often means too little memory for {app}. See the details below.");
+            ShowWindow();
         }
 
         // ---------- simple route (native) ----------
@@ -702,6 +869,12 @@ namespace AmCAT.Launcher
         {
             if (state != State.Running) { Log("Start AmCAT first."); return; }
             Log("Loading test data (State of the Union speeches)...");
+            if (IsAppRoute(Route))
+            {
+                int c = Cli("exec amcat4 amcat4 create-test-index", Log);
+                Log(c == 0 ? "Test data loaded: open AmCAT and look for 'State of the Union Speeches'." : "Loading test data failed.");
+                return;
+            }
             if (Route == "wsl")
             {
                 int c = Shell.Ctl("testdata", Log);
@@ -726,6 +899,12 @@ namespace AmCAT.Launcher
             var sb = new StringBuilder();
             sb.AppendLine("AmCAT diagnostic report " + DateTime.Now.ToString("yyyy-MM-dd HH:mm"));
             sb.AppendLine("Route: " + Route);
+            if (IsAppRoute(Route) && CliExe != null)
+            {
+                sb.AppendLine("== " + Path.GetFileName(CliExe) + " version"); Cli("version", l => sb.AppendLine(l), 30000);
+                sb.AppendLine("== containers"); Compose("ps -a", l => sb.AppendLine(l), 30000);
+                sb.AppendLine("== logs"); Compose("logs --no-color --tail 60", l => sb.AppendLine(l), 60000);
+            }
             if (Route == "wsl")
             {
                 sb.AppendLine("== wsl --version"); sb.AppendLine(Shell.Wsl("--version", 30000).output);

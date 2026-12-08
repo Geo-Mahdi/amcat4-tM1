@@ -4,3 +4,4 @@ launcher/obj/
 launcher-wsl/bin/
 launcher-wsl/obj/
 engine/rootfs/etc/amcat-engine-version
+installer/*.exe

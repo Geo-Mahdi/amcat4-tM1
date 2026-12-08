@@ -6,7 +6,7 @@
 # Usage: windows-installer/build.sh <path to ccs-amsterdam/amcat4 checkout at the release tag> [version]
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
-SRC="$(cd "$1" && pwd)"; VERSION="${2:-0.3.0}"
+SRC="$(cd "$1" && pwd)"; VERSION="${2:-0.4.0}"
 ES_VERSION=8.18.4; PY_VERSION=3.12.10; CADDY_VERSION=2.10.2
 DOTNET="${DOTNET:-dotnet}"
 W="$HERE/dist/work"; STAGE="$HERE/dist/stage"; rm -rf "$W" "$STAGE"; mkdir -p "$W" "$STAGE/runtime" "$STAGE/app/backend"
@@ -38,7 +38,7 @@ cp -r "$SRC/backend/amcat4" "$SRC/backend/templates" "$STAGE/app/backend/"
 pip wheel -q --no-deps -w "$W/wheel" "$SRC/backend"
 (cd "$W/wheel" && unzip -q -o amcat4-*.whl 'amcat4-*.dist-info/*' -d "$STAGE/app/backend")
 find "$STAGE/app/backend" -name __pycache__ -prune -exec rm -rf {} +
-cp "$HERE/native/run_amcat.py" "$HERE/native/Caddyfile" "$STAGE/app/"
+cp "$HERE/native/run_amcat.py" "$HERE/native/Caddyfile" "$HERE/native/docker-compose.yml" "$STAGE/app/"
 
 # web app
 cp -r "$SRC/frontend" "$W/fe" && (cd "$W/fe" && npx -y pnpm@9 install --frozen-lockfile && npx -y pnpm@9 build)
